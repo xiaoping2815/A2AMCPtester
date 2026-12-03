@@ -57,8 +57,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --generate-notes --target "$GITHUB_SHA" 2>/dev/null || true
           if [ "$RUNNER_OS" = "Windows" ]; then
+            gh release create "$GITHUB_REF_NAME" --generate-notes --target "$GITHUB_SHA" 2>/dev/null || true
             gh release upload "$GITHUB_REF_NAME" build/bin/a2amcp-tester.exe --clobber
           else
             gh release upload "$GITHUB_REF_NAME" build/bin/a2amcp-tester-darwin-arm64 --clobber
