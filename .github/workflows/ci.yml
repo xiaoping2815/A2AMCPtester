@@ -5,6 +5,9 @@ on:
     tags: ['v*']
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   release:
     name: ${{ matrix.os }}
@@ -22,7 +25,9 @@ jobs:
           go-version: stable
 
       - name: 安装 Wails CLI
-        run: go install github.com/wailsapp/wails/v2/cmd/wails@latest
+        run: |
+          go install github.com/wailsapp/wails/v2/cmd/wails@latest
+          echo "$HOME/go/bin" >> $GITHUB_PATH
 
       - name: 缓存 Go
         uses: actions/cache@v4
