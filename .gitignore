@@ -1,0 +1,10 @@
+build/bin
+build/appicon.png
+node_modules
+frontend/dist
+frontend/src/assets
+frontend/wailsjs
+*.exe
+*.log
+config.json
+reports/

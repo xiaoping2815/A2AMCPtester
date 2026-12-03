@@ -1,0 +1,23 @@
+{
+  "schema_version": 2,
+  "profile": "dev",
+  "protocol_versions": ["2025-06-18", "2025-03-26", "2024-11-05"],
+  "mcp_servers": [
+    {
+      "id": "mcp-demo",
+      "name": "demo-mcp",
+      "url": "http://127.0.0.1:8000/mcp",
+      "auth": { "type": "bearer", "token": "env:MCP_TOKEN" },
+      "protocol_version": "auto"
+    }
+  ],
+  "a2a_agents": [
+    {
+      "id": "a2a-demo",
+      "name": "demo-agent",
+      "url": "http://127.0.0.1:8001",
+      "auth": { "type": "none" }
+    }
+  ],
+  "openai_configs": []
+}
