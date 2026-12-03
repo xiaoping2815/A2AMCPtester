@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react'
-import { ConfigProvider, Layout, Tabs, Table, Button, Modal, Form, Input, Select, Card, Tag, Space, Typography, message, Empty, Divider, Alert } from 'antd'
+import { ConfigProvider, Layout, Tabs, Table, Button, Modal, Form, Input, InputNumber, Select, Card, Tag, Space, Typography, message, Empty, Divider, Alert } from 'antd'
 import {
   PlusOutlined, DeleteOutlined, PlayCircleOutlined, ToolOutlined,
   ExportOutlined, ApiOutlined, ThunderboltOutlined, HistoryOutlined,
