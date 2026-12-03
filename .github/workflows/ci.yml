@@ -9,13 +9,9 @@ permissions:
   contents: write
 
 jobs:
-  release:
-    name: ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-latest]
+  release-windows:
+    name: windows-latest
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -35,7 +31,7 @@ jobs:
           path: |
             ~/go/pkg/mod
             ~/.cache/go-build
-          key: ${{ runner.os }}-go-${{ hashFiles('**/go.sum') }}
+          key: windows-go-${{ hashFiles('**/go.sum') }}
 
       - name: 安装前端依赖
         working-directory: frontend
@@ -44,29 +40,71 @@ jobs:
       - name: 构建
         run: wails build
 
-      - name: macOS 产物重命名并列出
-        if: runner.os == 'macOS'
-        run: |
-          cd build/bin
-          [ -f a2amcp-tester ] && mv a2amcp-tester a2amcp-tester-darwin-arm64
-          ls -la
-
-      - name: 发布 Release 并上传产物
+      - name: 发布 Release
         if: startsWith(github.ref, 'refs/tags/')
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            gh release create "$GITHUB_REF_NAME" --generate-notes --target "$GITHUB_SHA" 2>/dev/null || true
-            gh release upload "$GITHUB_REF_NAME" build/bin/a2amcp-tester.exe --clobber
-          else
-            gh release upload "$GITHUB_REF_NAME" build/bin/a2amcp-tester-darwin-arm64 --clobber
-          fi
+          gh release create "$GITHUB_REF_NAME" --generate-notes --target "$GITHUB_SHA" 2>/dev/null || true
+          gh release upload "$GITHUB_REF_NAME" build/bin/a2amcp-tester.exe --clobber
 
       - name: 上传 CI 产物
         uses: actions/upload-artifact@v4
         with:
-          name: a2amcp-tester-${{ runner.os }}
+          name: a2amcp-tester-Windows
+          path: build/bin/
+          if-no-files-found: ignore
+
+  release-macos:
+    name: macos-latest
+    needs: release-windows
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+
+      - name: 安装 Wails CLI
+        run: |
+          go install github.com/wailsapp/wails/v2/cmd/wails@latest
+          echo "$HOME/go/bin" >> $GITHUB_PATH
+
+      - name: 缓存 Go
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: macos-go-${{ hashFiles('**/go.sum') }}
+
+      - name: 安装前端依赖
+        working-directory: frontend
+        run: npm ci || npm install
+
+      - name: 构建
+        run: wails build
+
+      - name: macOS 产物重命名
+        run: |
+          cd build/bin
+          [ -f a2amcp-tester ] && mv a2amcp-tester a2amcp-tester-darwin-arm64
+          ls -la
+
+      - name: 上传 macOS 产物到 Release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "$GITHUB_REF_NAME" build/bin/a2amcp-tester-darwin-arm64 --clobber
+
+      - name: 上传 CI 产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: a2amcp-tester-macOS
           path: build/bin/
           if-no-files-found: ignore
