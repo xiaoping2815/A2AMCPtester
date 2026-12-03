@@ -16,7 +16,7 @@ import (
 const (
 	githubRepo     = "xiaoping2815/A2AMCPtester"
 	githubAPI      = "https://api.github.com/repos/" + githubRepo + "/releases/latest"
-	currentVersion = "0.7.5"
+	currentVersion = "0.8.5"
 )
 
 // ─── 更新检查 ─────────────────────────────────────────────────────────────
@@ -72,7 +72,7 @@ func isAssetForPlatform(name string) bool {
 		return strings.HasSuffix(name, ".exe")
 	}
 	if goos == "darwin" {
-		return name == "a2amcp-tester" || strings.Contains(name, "darwin")
+		return strings.Contains(name, "darwin") || strings.HasSuffix(name, ".app.zip")
 	}
 	return name == "a2amcp-tester" || strings.Contains(name, "linux")
 }
@@ -80,6 +80,46 @@ func isAssetForPlatform(name string) bool {
 // ─── 下载并更新 ────────────────────────────────────────────────────────────
 
 func DownloadAndUpdate(assetURL string) string {
+	// macOS 的程序在 .app 包内，无法像 Windows 那样自替换，改为下载到「下载」目录
+	if runtime.GOOS == "darwin" {
+		return downloadForManualInstall(assetURL)
+	}
+	return downloadAndReplace(assetURL)
+}
+
+func downloadForManualInstall(assetURL string) string {
+	client := &http.Client{Timeout: 180 * time.Second}
+	resp, err := client.Get(assetURL)
+	if err != nil {
+		return fmt.Sprintf("下载失败: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return fmt.Sprintf("下载失败: HTTP %d", resp.StatusCode)
+	}
+
+	home, _ := os.UserHomeDir()
+	dir := filepath.Join(home, "Downloads")
+	if _, err := os.Stat(dir); err != nil {
+		dir = os.TempDir()
+	}
+	name := "a2amcp-tester-darwin-arm64.app.zip"
+	dst := filepath.Join(dir, name)
+
+	f, err := os.Create(dst)
+	if err != nil {
+		return fmt.Sprintf("写入失败: %v", err)
+	}
+	if _, err := io.Copy(f, resp.Body); err != nil {
+		f.Close()
+		return fmt.Sprintf("下载失败: %v", err)
+	}
+	f.Close()
+
+	return fmt.Sprintf("已下载到 %s\n请解压后将 a2amcp-tester.app 拖入「应用程序」覆盖旧版本", dst)
+}
+
+func downloadAndReplace(assetURL string) string {
 	client := &http.Client{Timeout: 120 * time.Second}
 	resp, err := client.Get(assetURL)
 	if err != nil {

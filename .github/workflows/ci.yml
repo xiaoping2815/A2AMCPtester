@@ -86,7 +86,11 @@ jobs:
         run: npm ci || npm install
 
       - name: 构建
-        run: wails build
+        run: wails build -platform darwin/arm64 -clean
+
+      - name: 验证架构
+        run: |
+          lipo -info build/bin/a2amcp-tester.app/Contents/MacOS/a2amcp-tester
 
       - name: macOS 产物打包
         run: |
