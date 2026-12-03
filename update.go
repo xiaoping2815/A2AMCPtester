@@ -14,8 +14,8 @@ import (
 )
 
 const (
-	githubRepo    = "xiaoping2815/A2AMCPtester"
-	githubAPI     = "https://api.github.com/repos/" + githubRepo + "/releases/latest"
+	githubRepo     = "xiaoping2815/A2AMCPtester"
+	githubAPI      = "https://api.github.com/repos/" + githubRepo + "/releases/latest"
 	currentVersion = "0.7.0"
 )
 
