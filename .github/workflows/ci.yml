@@ -113,4 +113,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release upload "$GITHUB_REF_NAME" build/bin/a2amcp-tester-darwin-arm64 --clobber
+          UPLOAD_URL=$(curl -s -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" \
+            | grep -o '"upload_url": *"[^"]*"' | sed 's/.*"\(.*\)"$/\1/' | sed 's/}$//')
+          echo "upload_url=$UPLOAD_URL"
+          curl -s -X POST -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Content-Type: application/octet-stream" \
+            --data-binary "@build/bin/a2amcp-tester-darwin-arm64" \
+            "$UPLOAD_URL?name=a2amcp-tester-darwin-arm64"
