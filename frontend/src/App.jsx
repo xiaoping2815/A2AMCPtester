@@ -3,6 +3,7 @@ import { ConfigProvider, Layout, Tabs, Table, Button, Modal, Form, Input, Select
 import {
   PlusOutlined, DeleteOutlined, PlayCircleOutlined, ToolOutlined,
   ExportOutlined, ApiOutlined, ThunderboltOutlined, HistoryOutlined,
+  SyncOutlined,
 } from '@ant-design/icons'
 import zhCN from 'antd/locale/zh_CN'
 
@@ -53,6 +54,24 @@ export default function App() {
               const msg = await call('ExportReport', tab === '服务' ? 'all' : tab.toLowerCase())
               message.info(msg)
             }}>导出 HTML</Button>
+            <Button icon={<SyncOutlined />} size="small" onClick={async () => {
+              const msg = await call('CheckUpdate')
+              if (msg.includes('发现新版本')) {
+                Modal.confirm({
+                  title: '发现新版本',
+                  content: msg + '，是否立即下载更新？',
+                  okText: '更新',
+                  cancelText: '取消',
+                  onOk: async () => {
+                  message.loading('正在下载更新…', 0)
+                  const result = await call('DownloadUpdate')
+                  message.info(result)
+                },
+              })
+              } else {
+                message.success(msg)
+              }
+            }}>检查更新</Button>
           </Space>
         </Header>
         <Content style={{ padding: 16, overflow: 'auto', background: '#f8f9fb' }}>

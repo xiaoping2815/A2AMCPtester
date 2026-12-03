@@ -296,6 +296,24 @@ func (a *App) RunAll() string {
 	return fmt.Sprintf("批量完成: %d 项，报告: %s", len(entries), path)
 }
 
+// ─── 更新 ─────────────────────────────────────────────────────────────────
+
+func (a *App) CheckUpdate() string {
+	latest, name, hasUpdate := CheckUpdate()
+	if !hasUpdate {
+		return fmt.Sprintf("已是最新版本 %s", currentVersion)
+	}
+	return fmt.Sprintf("发现新版本 %s（%s）", latest, name)
+}
+
+func (a *App) DownloadUpdate() string {
+	_, assetURL, hasUpdate := CheckUpdate()
+	if !hasUpdate {
+		return "已是最新版本"
+	}
+	return DownloadAndUpdate(assetURL)
+}
+
 // ─── main ─────────────────────────────────────────────────────────────────
 
 func main() {
