@@ -91,8 +91,19 @@ jobs:
       - name: macOS 产物重命名
         run: |
           cd build/bin
-          [ -f a2amcp-tester ] && mv a2amcp-tester a2amcp-tester-darwin-arm64
           ls -la
+          if [ ! -f a2amcp-tester ]; then
+            echo "::error::build/bin 中未找到 a2amcp-tester，目录内容如上"
+            exit 1
+          fi
+          mv a2amcp-tester a2amcp-tester-darwin-arm64
+
+      - name: 上传 CI 产物（应急）
+        uses: actions/upload-artifact@v4
+        with:
+          name: a2amcp-tester-macOS
+          path: build/bin/
+          if-no-files-found: error
 
       - name: 上传 macOS 产物到 Release
         if: startsWith(github.ref, 'refs/tags/')
@@ -101,10 +112,3 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release upload "$GITHUB_REF_NAME" build/bin/a2amcp-tester-darwin-arm64 --clobber
-
-      - name: 上传 CI 产物
-        uses: actions/upload-artifact@v4
-        with:
-          name: a2amcp-tester-macOS
-          path: build/bin/
-          if-no-files-found: ignore
