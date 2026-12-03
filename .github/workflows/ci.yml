@@ -88,23 +88,22 @@ jobs:
       - name: 构建
         run: wails build
 
-      - name: macOS 产物重命名
+      - name: macOS 产物打包
         run: |
           cd build/bin
           ls -la
-          FILE=$(ls -S | head -1)
-          if [ -z "$FILE" ] || [ "$FILE" = "total" ]; then
-            echo "::error::build/bin 为空"
+          if [ ! -d "a2amcp-tester.app" ]; then
+            echo "::error::未找到 a2amcp-tester.app"
             exit 1
           fi
-          echo "选中产物: $FILE"
-          mv "$FILE" a2amcp-tester-darwin-arm64
+          ditto -c -k --sequesterRsrc --keepParent a2amcp-tester.app a2amcp-tester-darwin-arm64.app.zip
+          ls -la
 
       - name: 上传 CI 产物（应急）
         uses: actions/upload-artifact@v4
         with:
           name: a2amcp-tester-macOS
-          path: build/bin/
+          path: build/bin/a2amcp-tester-darwin-arm64.app.zip
           if-no-files-found: error
 
       - name: 上传 macOS 产物到 Release
@@ -113,10 +112,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          UPLOAD_URL="https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets?name=a2amcp-tester-darwin-arm64"
+          UPLOAD_URL=$(curl -s -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" \
+            | jq -r '.upload_url' | sed 's/{.*}//')
           echo "upload_url=$UPLOAD_URL"
           curl -s -X POST -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Content-Type: application/octet-stream" \
-            --data-binary "@build/bin/a2amcp-tester-darwin-arm64" \
+            -H "Content-Type: application/zip" \
+            --data-binary "@build/bin/a2amcp-tester-darwin-arm64.app.zip" \
             -w "\nHTTP %{http_code}\n" \
-            "$UPLOAD_URL"
+            "$UPLOAD_URL?name=a2amcp-tester-darwin-arm64.app.zip"
