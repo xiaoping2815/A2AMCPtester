@@ -124,6 +124,13 @@ GUI 顶部「检查更新」会查 GitHub 最新 Release：
 | `cli.go` | CLI 模式 |
 | `frontend/dist/index.html` | 四页 UI（React + Ant Design） |
 
+## 文档
+
+| 文档 | 内容 |
+|---|---|
+| [doc/design.md](doc/design.md) | 设计讨论稿：架构、功能地图、界面结构、模块职责、打包与自动更新流程、技术选型取舍 |
+| [doc/devlog.md](doc/devlog.md) | 开发日志：逐项状态记录（历史权威文档） |
+
 ## 许可证
 
 MIT，见 [LICENSE](LICENSE)。
