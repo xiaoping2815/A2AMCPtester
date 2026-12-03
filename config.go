@@ -1,21 +1,24 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"time"
 )
 
 const SchemaVersion = 2
 
 var idSeq uint64
 
+// NewID 用时间戳+自增序列生成 ID，避免重启后序号归零造成的 ID 重复
 func NewID(prefix string) string {
 	n := atomic.AddUint64(&idSeq, 1)
-	return fmt.Sprintf("%s-%x", prefix, n)
+	return fmt.Sprintf("%s-%x%x", prefix, time.Now().UnixNano(), n)
 }
 
 // ─── AuthConfig ─────────────────────────────────────────────────────────
@@ -153,6 +156,12 @@ func ConfigPath() string {
 	return filepath.Join(filepath.Dir(exe), "config.json")
 }
 
+// stripBOM 去掉 UTF-8 BOM；Windows 记事本/PowerShell 保存的 JSON 常带 BOM，
+// 而 encoding/json 会因其直接报错，导致配置被当成空文件。
+func stripBOM(b []byte) []byte {
+	return bytes.TrimPrefix(b, []byte{0xEF, 0xBB, 0xBF})
+}
+
 func LoadConfig() (*AppConfig, string) {
 	path := ConfigPath()
 	data, err := os.ReadFile(path)
@@ -160,7 +169,7 @@ func LoadConfig() (*AppConfig, string) {
 		return defaultConfig(), ""
 	}
 	var cfg AppConfig
-	if err := json.Unmarshal(data, &cfg); err != nil {
+	if err := json.Unmarshal(stripBOM(data), &cfg); err != nil {
 		return defaultConfig(), fmt.Sprintf("配置解析失败（%s）：%s", path, err)
 	}
 	cfg.migrate()

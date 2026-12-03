@@ -168,7 +168,7 @@ h2{font-size:16px;font-weight:700;margin:28px 0 12px;padding-bottom:8px;border-b
 .kpi span{color:var(--t3);font-size:12px;font-weight:500;text-transform:uppercase;letter-spacing:.4px}
 .kpi.k-ok b{color:var(--ok)}.kpi.k-fail b{color:var(--fail)}.kpi.k-total b{color:var(--pri)}
 .tbl-wrap{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);overflow:hidden;box-shadow:0 1px 3px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.04);margin-bottom:24px;overflow-x:auto}
-table{width:100%;border-collapse:collapse}
+table{width:100%%;border-collapse:collapse}
 th,td{padding:10px 14px;text-align:left;border-bottom:1px solid var(--bl);vertical-align:middle}
 th{background:var(--muted-soft);color:var(--t2);font-weight:600;font-size:12px;text-transform:uppercase;letter-spacing:.5px}
 tr:last-child td{border-bottom:none}
@@ -180,7 +180,7 @@ td{font-size:13px}
 .badge.ok{background:var(--ok-soft);color:#047857;border:1px solid var(--ok-line)}
 .badge.bad{background:var(--fail-soft);color:#dc2626;border:1px solid var(--fail-line)}
 .badge.muted{background:var(--muted-soft);color:var(--t3);border:1px solid var(--muted-line)}
-.badge-dot{width:6px;height:6px;border-radius:50%;flex-shrink:0}
+.badge-dot{width:6px;height:6px;border-radius:50%%;flex-shrink:0}
 .badge.ok .badge-dot{background:var(--ok)}.badge.bad .badge-dot{background:var(--fail)}.badge.muted .badge-dot{background:var(--t3)}
 .card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:18px 20px;margin-bottom:14px;box-shadow:0 1px 3px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.04)}
 .card-head{display:flex;align-items:center;gap:10px;margin-bottom:4px;flex-wrap:wrap}
@@ -195,7 +195,7 @@ footer{color:var(--t3);font-size:12px;margin-top:28px;padding-top:16px;border-to
 @media print{body{padding:16px}.kpi,.card,.tbl-wrap{box-shadow:none;border:1px solid #ddd}pre.report{max-height:none}}
 </style></head><body>
 <h1>%s</h1>
-<div class="sub">生成时间 %s ｜ A2AMCP 测试工具 v0.7.0</div>
+<div class="sub">生成时间 %s ｜ A2AMCP 测试工具 v0.8.7</div>
 <div class="cards">
 <div class="kpi k-total"><b>%d</b><span>测试项</span></div>
 <div class="kpi k-ok"><b>%d</b><span>成功</span></div>
@@ -207,7 +207,9 @@ footer{color:var(--t3);font-size:12px;margin-top:28px;padding-top:16px;border-to
 %s
 <footer><span>A2AMCP 协议测试工具 v0.7.0</span><span>%s</span></footer>
 </body></html>`,
-		esc(title), esc(time.Now().Format("2006-01-02 15:04:05")),
+		esc(title),
+		esc(title),
+		esc(time.Now().Format("2006-01-02 15:04:05")),
 		total, pass, fail,
 		rows.String(), details.String(), esc(time.Now().Format("2006-01-02 15:04:05")),
 	)

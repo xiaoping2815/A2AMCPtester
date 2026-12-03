@@ -1,12 +1,15 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 )
 
 type ServerOptions struct {
@@ -22,18 +25,21 @@ var (
 	serverBind    string
 	serverOptions ServerOptions
 	serverMu      sync.Mutex
+	serverInst     *http.Server
 	inFlight      int
 )
 
 func StartServer(opts ServerOptions) (uint16, error) {
 	serverMu.Lock()
 	defer serverMu.Unlock()
-	StopServer()
+	// 若之前自己开着服务，先关掉；此时端口是被我们自己释放的，值得等待复用
+	wasRunning := serverInst != nil
+	stopServerLocked()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]interface{}{
-			"status": "ok", "server": "a2amcp-tester", "version": "0.7.0",
+			"status": "ok", "server": "a2amcp-tester", "version": currentVersion,
 			"port": serverPort, "bind": serverBind,
 		})
 	})
@@ -73,8 +79,12 @@ func StartServer(opts ServerOptions) (uint16, error) {
 			serverMu.Unlock()
 		}()
 
-		body := make([]byte, r.ContentLength)
-		r.Body.Read(body)
+		body, err := io.ReadAll(io.LimitReader(r.Body, 8<<20))
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]interface{}{"jsonrpc": "2.0", "id": nil, "error": map[string]string{"code": "-32700", "message": "read error"}})
+			return
+		}
 		var req map[string]interface{}
 		if err := json.Unmarshal(body, &req); err != nil {
 			w.WriteHeader(http.StatusBadRequest)
@@ -101,34 +111,80 @@ func StartServer(opts ServerOptions) (uint16, error) {
 		json.NewEncoder(w).Encode(map[string]interface{}{"jsonrpc": "2.0", "id": id, "result": result})
 	})
 
-	addr := fmt.Sprintf("%s:%d", opts.Bind, opts.Port)
-	ln, err := net.Listen("tcp", addr)
+	ln, err := listenWithFallback(opts.Bind, opts.Port, 9, wasRunning)
 	if err != nil {
-		// 端口被占用，尝试 +1~+9
-		for i := 1; i <= 9; i++ {
-			p := opts.Port + uint16(i)
-			ln, err = net.Listen("tcp", fmt.Sprintf("%s:%d", opts.Bind, p))
-			if err == nil {
-					opts.Port = p
-					break
-				}
-			}
-			if err != nil {
-				return 0, fmt.Errorf("绑定 %s:%d 失败: %v", opts.Bind, opts.Port, err)
-			}
-		}
+		return 0, err
+	}
+	opts.Port = uint16(ln.Addr().(*net.TCPAddr).Port)
 
 	serverOptions = opts
 	serverPort = opts.Port
 	serverBind = opts.Bind
 	serverRunning = true
+	serverInst = &http.Server{Handler: mux}
 
-	go http.Serve(ln, mux)
+	go func(s *http.Server) {
+		if err := s.Serve(ln); err != nil && err != http.ErrServerClosed {
+			serverMu.Lock()
+			serverRunning = false
+			serverMu.Unlock()
+		}
+	}(serverInst)
 	return opts.Port, nil
 }
 
+// listenWithFallback 绑定端口。
+// retryPort=true（重启自己的服务）时先在本端口多等一会儿，覆盖 Shutdown 后的 TIME_WAIT；
+// retryPort=false（首次启动）时直接顺延，避免端口真被别的程序占用时白等。
+func listenWithFallback(bind string, port uint16, maxTries int, retryPort bool) (net.Listener, error) {
+	var lastErr error
+	if retryPort {
+		for i := 0; i < 20; i++ {
+			ln, err := net.Listen("tcp", fmt.Sprintf("%s:%d", bind, port))
+			if err == nil {
+				return ln, nil
+			}
+			lastErr = err
+			time.Sleep(50 * time.Millisecond)
+		}
+	} else {
+		ln, err := net.Listen("tcp", fmt.Sprintf("%s:%d", bind, port))
+		if err == nil {
+			return ln, nil
+		}
+		lastErr = err
+	}
+	// 向后顺延
+	for i := 1; i <= maxTries; i++ {
+		p := int(port) + i
+		if p > 65535 {
+			break
+		}
+		ln, err := net.Listen("tcp", fmt.Sprintf("%s:%d", bind, p))
+		if err == nil {
+			return ln, nil
+		}
+		lastErr = err
+	}
+	return nil, fmt.Errorf("绑定 %s:%d 失败（已尝试 %d 个端口）: %v", bind, port, maxTries+1, lastErr)
+}
+
 func StopServer() {
+	serverMu.Lock()
+	defer serverMu.Unlock()
+	stopServerLocked()
+}
+
+// stopServerLocked 真正关闭监听端口；调用方需持有 serverMu
+func stopServerLocked() {
+	if serverInst != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = serverInst.Shutdown(ctx)
+		serverInst = nil
+	}
 	serverRunning = false
+	inFlight = 0
 }
 
 func IsServerRunning() (bool, uint16, string) {

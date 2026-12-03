@@ -24,8 +24,19 @@ func runCLI(args []string) {
 		fmt.Print(r.FormatReport())
 		if r.Connected { os.Exit(0) } else { os.Exit(1) }
 	case "all":
+		cfg, cfgErr := LoadConfig()
+		if cfgErr != "" {
+			fmt.Fprintln(os.Stderr, "⚠ "+cfgErr)
+		}
 		entries := runAllEntries()
-		if len(entries) == 0 { fmt.Println("配置中没有任何目标"); os.Exit(0) }
+		if len(entries) == 0 {
+			fmt.Println("配置中没有任何目标")
+			fmt.Printf("配置文件: %s\n", ConfigPath())
+			if cfgErr == "" && len(cfg.MCPServers) == 0 && len(cfg.A2AAgents) == 0 {
+				fmt.Println("提示: 配置已读取成功，但 mcp_servers / a2a_agents 均为空")
+			}
+			os.Exit(0)
+		}
 		path := DefaultReportPath()
 		WriteHTML(path, "A2AMCP 批量测试报告", entries)
 		fmt.Printf("批量完成: %d 项，报告: %s\n", len(entries), path)

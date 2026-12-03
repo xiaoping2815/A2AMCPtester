@@ -14,6 +14,14 @@ const { TextArea } = Input
 const Go = window.go?.main?.App || {}
 const call = async (m, ...a) => { try { return await Go[m](...a) } catch(e) { return 'ERROR: ' + e } }
 
+// Go 后端 JSON 字段为 snake_case；AuthConfig 无 Label() 方法，需前端自行计算
+const authLabel = (a) => {
+  if (!a) return '无'
+  if (a.type === 'bearer') return a.token ? 'Bearer' : 'Bearer(空)'
+  if (a.type === 'oauth') return a.access_token ? 'OAuth ✓' : 'OAuth'
+  return '无'
+}
+
 export default function App() {
   const [config, setConfig] = useState(null)
   const [configPath, setConfigPath] = useState('')
@@ -46,7 +54,7 @@ export default function App() {
       <Layout style={{ height: '100vh' }}>
         <Header style={{ display: 'flex', alignItems: 'center', background: '#fff', borderBottom: '1px solid #e2e6ed', padding: '0 16px', height: 56, lineHeight: '56px', gap: 12 }}>
           <Title level={4} style={{ margin: 0, whiteSpace: 'nowrap', flexShrink: 0 }} title={configPath}>A2A / MCP 协议测试工具</Title>
-          <Tag color="success" style={{ flexShrink: 0, margin: 0 }}>{config.Profile || 'dev'}</Tag>
+          <Tag color="success" style={{ flexShrink: 0, margin: 0 }}>{config.profile || 'dev'}</Tag>
         </Header>
         <Content style={{ padding: 16, overflow: 'auto', background: '#f8f9fb' }}>
           <div style={{ display: 'block', marginBottom: 8 }}>
@@ -90,16 +98,18 @@ export default function App() {
 
 // ─── MCP 页 ────────────────────────────────────────────────────────────────
 
-function MCPPage({ config, onRefresh, onSave }) {
+function MCPPage({ config, onRefresh }) {
   const [results, setResults] = useState({})
   const [toolTarget, setToolTarget] = useState(null)
   const [toolForm] = Form.useForm()
   const [modalOpen, setModalOpen] = useState(false)
   const [form] = Form.useForm()
 
+  const serverList = config.mcp_servers || []
+
   const loadResults = useCallback(async () => {
     const r = {}
-    for (const s of (config.MCPServers || [])) { r[s.ID] = await call('GetResult', s.ID) }
+    for (const s of serverList) { r[s.id] = await call('GetResult', s.id) }
     setResults(r)
   }, [config])
 
@@ -108,6 +118,7 @@ function MCPPage({ config, onRefresh, onSave }) {
   const test = async (i) => {
     const msg = await call('TestMCP', i)
     if (msg?.startsWith('⚠')) { message.warning(msg); return }
+    if (msg) { message.error(msg); return }
     message.success('测试完成'); loadResults()
   }
 
@@ -117,9 +128,9 @@ function MCPPage({ config, onRefresh, onSave }) {
     const v = await form.validateFields()
     const name = v.url ? v.url.replace(/^https?:\/\//, '').replace(/\/.*$/, '') : 'server'
     const obj = {
-      ID: '', Name: name, URL: v.url,
-      Auth: { Type: v.auth || 'none', Token: v.token || '' },
-      ProtocolVersion: v.ver || 'auto',
+      id: '', name, url: v.url,
+      auth: { type: v.auth || 'none', token: v.token || '' },
+      protocol_version: v.ver || 'auto',
     }
     const err = await call('AddMCPServer', obj)
     if (err) { message.error(err) } else { message.success('已添加'); setModalOpen(false); onRefresh() }
@@ -128,18 +139,19 @@ function MCPPage({ config, onRefresh, onSave }) {
   const runTool = async () => {
     const v = await toolForm.validateFields()
     const r = await call('CallTool', toolTarget, v.tool, v.args || '{}')
-    message.info(r.includes('✅') ? '调用成功' : '调用失败')
+    Modal.info({ title: '调用结果', content: <pre style={{ whiteSpace: 'pre-wrap', fontSize: 12 }}>{r}</pre>, width: 600 })
   }
 
   const columns = [
     { title: '状态', dataIndex: 'status', width: 80, render: (_, r) => {
-      const txt = results[r.ID] || ''
+      const txt = results[r.id] || ''
       return txt.includes('✅') ? <Tag color="success">成功</Tag> : txt.includes('❌') ? <Tag color="error">失败</Tag> : <Tag>未测</Tag>
     }},
-    { title: '名称', dataIndex: 'Name', width: 140 },
-    { title: '版本', dataIndex: 'ProtocolVersion', width: 80, render: v => v || 'auto' },
-    { title: '鉴权', dataIndex: 'Auth', width: 80, render: a => a?.Label() || '无' },
-    { title: '操作', width: 200, render: (_, r, i) => (
+    { title: '名称', dataIndex: 'name', width: 140, ellipsis: true },
+    { title: 'URL', dataIndex: 'url', ellipsis: true },
+    { title: '版本', dataIndex: 'protocol_version', width: 90, render: v => v || 'auto' },
+    { title: '鉴权', dataIndex: 'auth', width: 80, render: a => authLabel(a) },
+    { title: '操作', width: 190, render: (_, r, i) => (
       <Space size="small">
         <Button type="primary" size="small" icon={<PlayCircleOutlined />} onClick={() => test(i)}>测试</Button>
         <Button size="small" icon={<ToolOutlined />} onClick={() => setToolTarget(i)}>调用</Button>
@@ -152,13 +164,21 @@ function MCPPage({ config, onRefresh, onSave }) {
     <div>
       <Space style={{ marginBottom: 16 }}>
         <Button type="primary" icon={<PlusOutlined />} onClick={() => { form.resetFields(); setModalOpen(true) }}>添加 Server</Button>
-        <Text type="secondary">共 {(config.MCPServers || []).length} 个</Text>
+        <Text type="secondary">共 {serverList.length} 个</Text>
       </Space>
 
-      <Table dataSource={config.MCPServers || []} columns={columns} rowKey="ID" size="small" pagination={false} style={{ marginBottom: 16 }} />
+      <Table
+        dataSource={serverList}
+        columns={columns}
+        rowKey="id"
+        size="small"
+        pagination={false}
+        style={{ marginBottom: 16 }}
+        locale={{ emptyText: '暂无 MCP Server，点上方「添加 Server」新建' }}
+      />
 
       {toolTarget !== null && (
-        <Card title={`试调用工具（目标: ${(config.MCPServers||[])[toolTarget]?.Name}）`} size="small" style={{ marginBottom: 16 }}
+        <Card title={`试调用工具（目标: ${serverList[toolTarget]?.name}）`} size="small" style={{ marginBottom: 16 }}
           extra={<Button size="small" onClick={() => setToolTarget(null)}>收起</Button>}>
           <Form form={toolForm} layout="inline" onFinish={runTool}>
           <Form.Item name="tool" label="工具名" rules={[{ required: true }]}><Input placeholder="echo" /></Form.Item>
@@ -169,18 +189,20 @@ function MCPPage({ config, onRefresh, onSave }) {
       )}
 
       <Card title="测试结果" size="small">
-        {(config.MCPServers || []).filter(s => results[s.ID]).map(s => (
-          <pre key={s.ID} style={{ background: '#fafbfc', border: '1px solid #eef1f6', borderRadius: 6, padding: 12, fontSize: 12, fontFamily: 'ui-monospace, Consolas, monospace', marginBottom: 8, maxHeight: 300, overflow: 'auto' }}>
-            {results[s.ID]}
+        {serverList.filter(s => results[s.id]).map(s => (
+          <pre key={s.id} style={{ background: '#fafbfc', border: '1px solid #eef1f6', borderRadius: 6, padding: 12, fontSize: 12, fontFamily: 'ui-monospace, Consolas, monospace', marginBottom: 8, maxHeight: 300, overflow: 'auto' }}>
+            {results[s.id]}
           </pre>
         ))}
-        {!(config.MCPServers || []).some(s => results[s.ID]) && <Empty description="暂无结果，点击测试运行" />}
+        {!serverList.some(s => results[s.id]) && <Empty description="暂无结果，点击测试运行" />}
       </Card>
 
-      <Modal title="新增 MCP Server" open={modalOpen} onOk={save} onCancel={() => setModalOpen(false)} width={500}>
+      <Modal title="新增 MCP Server" open={modalOpen} onOk={save} onCancel={() => setModalOpen(false)} width={500} okText="添加" cancelText="取消">
           <Form form={form} layout="vertical">
-            <Form.Item name="url" label="URL" rules={[{ required: true }]}><Input placeholder="http://host/mcp" /></Form.Item>
-            <Form.Item name="auth" label="鉴权"><Select options={[{value:'none',label:'无鉴权'},{value:'bearer',label:'Bearer'}]} /></Form.Item>
+            <Form.Item name="url" label="URL" rules={[{ required: true, message: '请填写 URL' }]}>
+              <Input placeholder="http://host/mcp" />
+            </Form.Item>
+            <Form.Item name="auth" label="鉴权" initialValue="none"><Select options={[{value:'none',label:'无鉴权'},{value:'bearer',label:'Bearer'}]} /></Form.Item>
             <Form.Item name="token" label="Token（支持 env:）"><Input placeholder="env:TOKEN" /></Form.Item>
             <Form.Item name="ver" label="协议版本"><Input placeholder="auto" /></Form.Item>
           </Form>
@@ -191,14 +213,16 @@ function MCPPage({ config, onRefresh, onSave }) {
 
 // ─── A2A 页 ────────────────────────────────────────────────────────────────
 
-function A2APage({ config, onRefresh, onSave }) {
+function A2APage({ config, onRefresh }) {
   const [results, setResults] = useState({})
   const [modalOpen, setModalOpen] = useState(false)
   const [form] = Form.useForm()
 
+  const agentList = config.a2a_agents || []
+
   const loadResults = useCallback(async () => {
     const r = {}
-    for (const a of (config.A2AAgents || [])) { r[a.ID] = await call('GetResult', a.ID) }
+    for (const a of agentList) { r[a.id] = await call('GetResult', a.id) }
     setResults(r)
   }, [config])
 
@@ -207,6 +231,7 @@ function A2APage({ config, onRefresh, onSave }) {
   const test = async (i) => {
     const msg = await call('TestA2A', i)
     if (msg?.startsWith('⚠')) { message.warning(msg); return }
+    if (msg) { message.error(msg); return }
     message.success('测试完成'); loadResults()
   }
 
@@ -216,8 +241,8 @@ function A2APage({ config, onRefresh, onSave }) {
     const v = await form.validateFields()
     const name = v.url ? v.url.replace(/^https?:\/\//, '').replace(/\/.*$/, '') : 'agent'
     const obj = {
-      ID: '', Name: name, URL: v.url,
-      Auth: { Type: v.auth || 'none', Token: v.token || '' },
+      id: '', name, url: v.url,
+      auth: { type: v.auth || 'none', token: v.token || '' },
     }
     const err = await call('AddA2AAgent', obj)
     if (err) { message.error(err) } else { message.success('已添加'); setModalOpen(false); onRefresh() }
@@ -225,11 +250,12 @@ function A2APage({ config, onRefresh, onSave }) {
 
   const columns = [
     { title: '状态', dataIndex: 'status', width: 80, render: (_, r) => {
-      const txt = results[r.ID] || ''
+      const txt = results[r.id] || ''
       return txt.includes('✅') ? <Tag color="success">成功</Tag> : txt.includes('❌') ? <Tag color="error">失败</Tag> : <Tag>未测</Tag>
     }},
-    { title: '名称', dataIndex: 'Name', width: 140 },
-    { title: '鉴权', dataIndex: 'Auth', width: 80, render: a => a?.Label() || '无' },
+    { title: '名称', dataIndex: 'name', width: 140, ellipsis: true },
+    { title: 'URL', dataIndex: 'url', ellipsis: true },
+    { title: '鉴权', dataIndex: 'auth', width: 80, render: a => authLabel(a) },
     { title: '操作', width: 120, render: (_, r, i) => (
       <Space size="small">
         <Button type="primary" size="small" icon={<PlayCircleOutlined />} onClick={() => test(i)}>测试</Button>
@@ -242,24 +268,34 @@ function A2APage({ config, onRefresh, onSave }) {
     <div>
       <Space style={{ marginBottom: 16 }}>
         <Button type="primary" icon={<PlusOutlined />} onClick={() => { form.resetFields(); setModalOpen(true) }}>添加 Agent</Button>
-        <Text type="secondary">共 {(config.A2AAgents || []).length} 个</Text>
+        <Text type="secondary">共 {agentList.length} 个</Text>
       </Space>
 
-      <Table dataSource={config.A2AAgents || []} columns={columns} rowKey="ID" size="small" pagination={false} style={{ marginBottom: 16 }} />
+      <Table
+        dataSource={agentList}
+        columns={columns}
+        rowKey="id"
+        size="small"
+        pagination={false}
+        style={{ marginBottom: 16 }}
+        locale={{ emptyText: '暂无 A2A Agent，点上方「添加 Agent」新建' }}
+      />
 
       <Card title="测试结果" size="small">
-        {(config.A2AAgents || []).filter(a => results[a.ID]).map(a => (
-          <pre key={a.ID} style={{ background: '#fafbfc', border: '1px solid #eef1f6', borderRadius: 6, padding: 12, fontSize: 12, fontFamily: 'ui-monospace, Consolas, monospace', marginBottom: 8, maxHeight: 300, overflow: 'auto' }}>
-            {results[a.ID]}
+        {agentList.filter(a => results[a.id]).map(a => (
+          <pre key={a.id} style={{ background: '#fafbfc', border: '1px solid #eef1f6', borderRadius: 6, padding: 12, fontSize: 12, fontFamily: 'ui-monospace, Consolas, monospace', marginBottom: 8, maxHeight: 300, overflow: 'auto' }}>
+            {results[a.id]}
           </pre>
         ))}
-        {!(config.A2AAgents || []).some(a => results[a.ID]) && <Empty description="暂无结果" />}
+        {!agentList.some(a => results[a.id]) && <Empty description="暂无结果" />}
       </Card>
 
-      <Modal title="新增 A2A Agent" open={modalOpen} onOk={save} onCancel={() => setModalOpen(false)} width={500}>
+      <Modal title="新增 A2A Agent" open={modalOpen} onOk={save} onCancel={() => setModalOpen(false)} width={500} okText="添加" cancelText="取消">
           <Form form={form} layout="vertical">
-            <Form.Item name="url" label="URL" rules={[{ required: true }]}><Input placeholder="http://agent-host" /></Form.Item>
-            <Form.Item name="auth" label="鉴权"><Select options={[{value:'none',label:'无鉴权'},{value:'bearer',label:'Bearer'}]} /></Form.Item>
+            <Form.Item name="url" label="URL" rules={[{ required: true, message: '请填写 URL' }]}>
+              <Input placeholder="http://agent-host" />
+            </Form.Item>
+            <Form.Item name="auth" label="鉴权" initialValue="none"><Select options={[{value:'none',label:'无鉴权'},{value:'bearer',label:'Bearer'}]} /></Form.Item>
             <Form.Item name="token" label="Token（支持 env:）"><Input placeholder="env:TOKEN" /></Form.Item>
           </Form>
       </Modal>
@@ -269,33 +305,35 @@ function A2APage({ config, onRefresh, onSave }) {
 
 // ─── OpenAI 页 ─────────────────────────────────────────────────────────────
 
-function OpenAIPage({ config, onRefresh, onSave }) {
+function OpenAIPage({ config, onSave }) {
   const [modalOpen, setModalOpen] = useState(false)
   const [form] = Form.useForm()
 
+  const cfgList = config.openai_configs || []
+
   const save = async () => {
     const v = await form.validateFields()
-    const newCfg = { ...config }
-    newCfg.OpenAICfgs = newCfg.OpenAICfgs || []
+    const newCfg = JSON.parse(JSON.stringify(config))
+    newCfg.openai_configs = newCfg.openai_configs || []
     const name = v.base ? v.base.replace(/^https?:\/\//, '').replace(/\/.*$/, '') : 'llm'
-    newCfg.OpenAICfgs.push({
-      ID: '', Name: name, BaseURL: v.base, APIKey: v.key, Model: v.model,
-      Temperature: parseFloat(v.temp) || 0.7, MaxTokens: parseInt(v.max) || 0, SystemPrompt: '',
+    newCfg.openai_configs.push({
+      id: '', name, base_url: v.base, api_key: v.key || '', model: v.model || '',
+      temperature: parseFloat(v.temp) || 0.7, max_tokens: parseInt(v.max) || 0, system_prompt: '',
     })
     onSave(newCfg)
     setModalOpen(false)
   }
 
   const del = async (i) => {
-    const newCfg = { ...config }
-    newCfg.OpenAICfgs.splice(i, 1)
+    const newCfg = JSON.parse(JSON.stringify(config))
+    newCfg.openai_configs.splice(i, 1)
     onSave(newCfg)
   }
 
   const columns = [
-    { title: '名称', dataIndex: 'Name' },
-    { title: '模型', dataIndex: 'Model' },
-    { title: 'Base URL', dataIndex: 'BaseURL' },
+    { title: '名称', dataIndex: 'name', ellipsis: true },
+    { title: '模型', dataIndex: 'model' },
+    { title: 'Base URL', dataIndex: 'base_url', ellipsis: true },
     { title: '操作', width: 80, render: (_, r, i) => <Button danger size="small" icon={<DeleteOutlined />} onClick={() => del(i)} /> },
   ]
 
@@ -303,17 +341,25 @@ function OpenAIPage({ config, onRefresh, onSave }) {
     <div>
       <Space style={{ marginBottom: 16 }}>
         <Button type="primary" icon={<PlusOutlined />} onClick={() => { form.resetFields(); setModalOpen(true) }}>添加模型</Button>
-        <Text type="secondary">共 {(config.OpenAICfgs || []).length} 个（辅助功能）</Text>
+        <Text type="secondary">共 {cfgList.length} 个（辅助功能）</Text>
       </Space>
-      <Table dataSource={config.OpenAICfgs || []} columns={columns} rowKey="ID" size="small" pagination={false} style={{ marginBottom: 16 }} />
+      <Table
+        dataSource={cfgList}
+        columns={columns}
+        rowKey="id"
+        size="small"
+        pagination={false}
+        style={{ marginBottom: 16 }}
+        locale={{ emptyText: '暂无模型配置' }}
+      />
       <Card title="大模型 → A2A 对话" size="small">
           <Paragraph type="secondary">先用当前模型生成内容，再通过 A2A message/send 发给目标 Agent</Paragraph>
           <TextArea rows={3} placeholder="输入要发送的内容" style={{ marginBottom: 8 }} />
           <Button type="primary" icon={<ThunderboltOutlined />}>发送</Button>
         </Card>
-      <Modal title="新增大模型配置" open={modalOpen} onOk={save} onCancel={() => setModalOpen(false)} width={500}>
+      <Modal title="新增大模型配置" open={modalOpen} onOk={save} onCancel={() => setModalOpen(false)} width={500} okText="添加" cancelText="取消">
           <Form form={form} layout="vertical">
-            <Form.Item name="base" label="Base URL" rules={[{ required: true }]}><Input placeholder="https://api.openai.com/v1" /></Form.Item>
+            <Form.Item name="base" label="Base URL" rules={[{ required: true, message: '请填写 Base URL' }]}><Input placeholder="https://api.openai.com/v1" /></Form.Item>
             <Form.Item name="key" label="API Key（支持 env:）"><Input placeholder="env:OPENAI_KEY" /></Form.Item>
             <Form.Item name="model" label="模型名"><Input placeholder="gpt-4o" /></Form.Item>
             <Form.Item name="temp" label="temperature"><Input placeholder="0.7" /></Form.Item>
@@ -333,7 +379,8 @@ function ServicePage() {
 
   const refresh = useCallback(async () => {
     setStatus(await call('GetServerStatus'))
-    setHistory(await call('GetHistory', 8) || [])
+    const h = await call('GetHistory', 8)
+    setHistory(Array.isArray(h) ? h : [])
   }, [])
 
   useEffect(() => { refresh() }, [refresh])
@@ -350,19 +397,19 @@ function ServicePage() {
     <div>
       <Card title="内置 MCP Server（对外提供服务）" size="small" style={{ marginBottom: 16 }}>
         <Paragraph type="secondary">本程序可作为 MCP 服务端被其他 Agent 调用；默认只监听本机。</Paragraph>
-        <Form form={form} layout="inline" onFinish={start} style={{ marginBottom: 16 }}>
-          <Form.Item name="bind" label="监听地址"><Input defaultValue="127.0.0.1" style={{ width: 150 }} /></Form.Item>
-          <Form.Item name="port" label="端口" rules={[{ required: true }]}><InputNumber defaultValue={7801} min={1} max={65535} /></Form.Item>
+        <Form form={form} layout="inline" onFinish={start} style={{ marginBottom: 16 }} initialValues={{ bind: '127.0.0.1', port: 7801 }}>
+          <Form.Item name="bind" label="监听地址"><Input style={{ width: 150 }} /></Form.Item>
+          <Form.Item name="port" label="端口" rules={[{ required: true, message: '请填写端口' }]}><InputNumber min={1} max={65535} /></Form.Item>
           <Form.Item name="token" label="Token"><Input placeholder="留空则不鉴权" style={{ width: 200 }} /></Form.Item>
           <Form.Item><Button type="primary" htmlType="submit" icon={<ApiOutlined />}>启动服务</Button></Form.Item>
           <Form.Item><Button onClick={stop}>停止服务</Button></Form.Item>
         </Form>
-        <Alert message={status} type={status.includes('运行中') ? 'success' : 'info'} showIcon />
+        <Alert message={status || '未启动'} type={status?.includes('运行中') ? 'success' : 'info'} showIcon />
       </Card>
 
       <Card title="对外工具清单" size="small" style={{ marginBottom: 16 }}>
         <pre style={{ fontSize: 12, fontFamily: 'ui-monospace, Consolas, monospace', color: '#59616e' }}>
-{`list_targets    列出配置里的 MCP / A2A 目标
+{`list_targets     列出配置里的 MCP / A2A 目标
 check_mcp        测试一个 MCP Server
 check_a2a        测试一个 A2A Agent
 call_mcp_tool    试调用工具（tools/call）
@@ -385,7 +432,7 @@ export_report    批量测试并导出 HTML 报告`}
         {history.length > 0 ? (
           history.map((h, i) => (
             <div key={i} style={{ fontSize: 12, fontFamily: 'ui-monospace, Consolas, monospace', padding: '4px 0', borderBottom: '1px solid #f0f0f0' }}>
-              {h.Time}　{h.Kind} {h.Name}　{h.Connected ? '✅' : '❌'}　{h.LatencyMs} ms
+              {h.time}　{h.kind} {h.name}　{h.connected ? '✅' : '❌'}　{h.latency_ms} ms
             </div>
           ))
         ) : <Empty description="暂无历史" />}
