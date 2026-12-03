@@ -19,14 +19,28 @@
 
 ## 快速开始
 
-### 构建
+### 直接下载（推荐）
+
+到 [Releases](https://github.com/xiaoping2815/A2AMCPtester/releases/latest) 下载对应平台产物：
+
+| 平台 | 文件 | 说明 |
+|---|---|---|
+| Windows (x64) | `a2amcp-tester.exe` | 单文件，双击即用 |
+| macOS (Apple Silicon / arm64) | `a2amcp-tester-darwin-arm64.app.zip` | 解压后拖进「应用程序」 |
+
+**macOS 首次打开会被 Gatekeeper 拦截**（未做代码签名）：右键点 App → 打开，或到 系统设置 → 隐私与安全性 点「仍要打开」。之后可正常双击。
+
+> 仅提供 arm64，Intel Mac 需自行编译。
+
+### 从源码构建
 
 ```bash
 cd a2amcp-tester
-wails build
+wails build                                    # 当前平台
+wails build -platform darwin/arm64 -clean      # 指定平台
 ```
 
-产物：`build/bin/a2amcp-tester`（Windows 为 `.exe`）。
+产物：`build/bin/a2amcp-tester`（Windows 为 `a2amcp-tester.exe`，macOS 为 `a2amcp-tester.app` 应用包）。
 
 ### 运行
 
@@ -34,6 +48,13 @@ wails build
 ./build/bin/a2amcp-tester            # GUI
 ./build/bin/a2amcp-tester --cli mcp http://host/mcp   # CLI
 ```
+
+### 自动更新
+
+GUI 顶部「检查更新」会查 GitHub 最新 Release：
+
+- **Windows**：自动下载、备份旧 exe、替换并重启
+- **macOS**：下载 zip 到「下载」文件夹，提示手动解压覆盖（程序在 `.app` 包内，无法自替换）
 
 ## 配置
 
