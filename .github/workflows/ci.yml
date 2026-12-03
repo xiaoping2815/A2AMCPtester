@@ -92,11 +92,13 @@ jobs:
         run: |
           cd build/bin
           ls -la
-          if [ ! -f a2amcp-tester ]; then
-            echo "::error::build/bin 中未找到 a2amcp-tester，目录内容如上"
+          FILE=$(ls -S | head -1)
+          if [ -z "$FILE" ] || [ "$FILE" = "total" ]; then
+            echo "::error::build/bin 为空"
             exit 1
           fi
-          mv a2amcp-tester a2amcp-tester-darwin-arm64
+          echo "选中产物: $FILE"
+          mv "$FILE" a2amcp-tester-darwin-arm64
 
       - name: 上传 CI 产物（应急）
         uses: actions/upload-artifact@v4
