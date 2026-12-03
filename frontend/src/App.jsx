@@ -17,6 +17,7 @@ const call = async (m, ...a) => { try { return await Go[m](...a) } catch(e) { re
 export default function App() {
   const [config, setConfig] = useState(null)
   const [configPath, setConfigPath] = useState('')
+  const [activeTab, setActiveTab] = useState('mcp')
 
   const refresh = useCallback(async () => {
     const cfg = await call('GetConfig')
@@ -43,39 +44,44 @@ export default function App() {
   return (
     <ConfigProvider locale={zhCN} theme={{ token: { colorPrimary: '#3b82f6', borderRadius: 8 } }}>
       <Layout style={{ height: '100vh' }}>
-        <Header style={{ display: 'flex', alignItems: 'center', background: '#fff', borderBottom: '1px solid #e2e6ed', padding: '0 20px' }}>
-          <Title level={4} style={{ margin: 0, marginRight: 24, whiteSpace: 'nowrap' }}>A2A / MCP 协议测试工具</Title>
-          <div style={{ flex: 1 }} />
-          <Space size="middle">
-            <Tag color="success">{config.Profile || 'dev'}</Tag>
-            <Text type="secondary" style={{ fontSize: 12 }}>{configPath}</Text>
-            <Button icon={<ExportOutlined />} size="small" onClick={async () => {
-              const tab = document.querySelector('.ant-tabs-active-key')?.textContent || 'mcp'
-              const msg = await call('ExportReport', tab === '服务' ? 'all' : tab.toLowerCase())
-              message.info(msg)
-            }}>导出 HTML</Button>
-            <Button icon={<SyncOutlined />} size="small" onClick={async () => {
-              const msg = await call('CheckUpdate')
-              if (msg.includes('发现新版本')) {
-                Modal.confirm({
-                  title: '发现新版本',
-                  content: msg + '，是否立即下载更新？',
-                  okText: '更新',
-                  cancelText: '取消',
-                  onOk: async () => {
-                  message.loading('正在下载更新…', 0)
-                  const result = await call('DownloadUpdate')
-                  message.info(result)
-                },
-              })
-              } else {
-                message.success(msg)
-              }
-            }}>检查更新</Button>
-          </Space>
+        <Header style={{ display: 'flex', alignItems: 'center', background: '#fff', borderBottom: '1px solid #e2e6ed', padding: '0 16px', height: 56, lineHeight: '56px', gap: 12 }}>
+          <Title level={4} style={{ margin: 0, whiteSpace: 'nowrap', flexShrink: 0 }} title={configPath}>A2A / MCP 协议测试工具</Title>
+          <Tag color="success" style={{ flexShrink: 0, margin: 0 }}>{config.Profile || 'dev'}</Tag>
         </Header>
         <Content style={{ padding: 16, overflow: 'auto', background: '#f8f9fb' }}>
-          <Tabs items={items} defaultActiveKey="mcp" />
+          <div style={{ display: 'block', marginBottom: 8 }}>
+            <button
+              type="button"
+              style={{ padding: '4px 12px', borderRadius: 6, border: '1px solid #3b82f6', background: '#3b82f6', color: '#fff', cursor: 'pointer', marginRight: 8 }}
+              onClick={async () => {
+                message.info(await call('ExportReport', activeTab === 'service' ? 'all' : activeTab === 'a2a' ? 'A2A' : activeTab === 'openai' ? 'OpenAI' : 'MCP'))
+              }}
+            >导出 HTML</button>
+            <button
+              type="button"
+              style={{ padding: '4px 12px', borderRadius: 6, border: '1px solid #3b82f6', background: '#fff', color: '#3b82f6', cursor: 'pointer' }}
+              onClick={async () => {
+                const msg = await call('CheckUpdate')
+                if (msg.includes('发现新版本')) {
+                  Modal.confirm({
+                    title: '发现新版本',
+                    content: msg + '，是否立即下载更新？',
+                    okText: '更新',
+                    cancelText: '取消',
+                    onOk: async () => {
+                      const hide = message.loading('正在下载更新…', 0)
+                      const result = await call('DownloadUpdate')
+                      hide()
+                      message.info(result)
+                    },
+                  })
+                } else {
+                  message.success(msg)
+                }
+              }}
+            >检查更新</button>
+          </div>
+          <Tabs items={items} activeKey={activeTab} onChange={setActiveTab} />
         </Content>
       </Layout>
     </ConfigProvider>
