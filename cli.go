@@ -59,12 +59,20 @@ func runCLI(args []string) {
 		}
 		runCLIOAuth(args[1:])
 	case "connector":
-		// --cli connector <connector.zip>
+		// --cli connector <connector.zip> [--spec workbuddy|ta]
 		if len(args) < 2 {
-			fmt.Println("用法: --cli connector <connector.zip>")
+			fmt.Println("用法: --cli connector <connector.zip> [--spec workbuddy|ta]")
+			fmt.Println("  --spec  规范类型，默认 workbuddy")
 			os.Exit(2)
 		}
-		rep := ValidateConnectorZip(args[1])
+		zipPath := args[1]
+		spec := "workbuddy"
+		for i := 2; i < len(args)-1; i++ {
+			if args[i] == "--spec" {
+				spec = args[i+1]
+			}
+		}
+		rep := ValidateConnectorZipWithSpec(zipPath, NormalizeSpec(spec))
 		fmt.Print(rep.FormatReport())
 		if !rep.OK {
 			os.Exit(1)
@@ -159,7 +167,8 @@ CLI:
   --cli a2a     <url>            测试单个 A2A Agent
   --cli oauth   <mcp-url>        执行 OAuth 授权（发现→DCR→PKCE→换 token）
                [--save <path>]   授权成功后写入配置
-  --cli connector <zip>          校验 WorkBuddy Connector 交付包
+  --cli connector <zip>          校验 Connector 交付包
+               [--spec workbuddy|ta]  指定规范，默认 workbuddy
   --cli all                      批量测试并导出报告
   --cli report                   批量测试并导出报告
   --cli serve                    常驻 MCP Server

@@ -462,8 +462,8 @@ func (a *App) RefreshOAuth(idx int) string {
 // ─── Connector 校验 ───────────────────────────────────────────────────────
 
 // PickAndValidateConnector 打开文件选择框选 zip 并校验，返回文本报告。
-// 由前端调用；取消选择时返回空串。
-func (a *App) PickAndValidateConnector() (string, error) {
+// spec 为规范类型（workbuddy / ta）；取消选择时返回空串。
+func (a *App) PickAndValidateConnector(spec string) (string, error) {
 	if a.ctx == nil {
 		return "", fmt.Errorf("窗口未就绪")
 	}
@@ -480,7 +480,7 @@ func (a *App) PickAndValidateConnector() (string, error) {
 	if path == "" {
 		return "", nil // 用户取消
 	}
-	rep := ValidateConnectorZip(path)
+	rep := ValidateConnectorZipWithSpec(path, NormalizeSpec(spec))
 	a.mu.Lock()
 	a.lastConnector = rep
 	a.mu.Unlock()
@@ -489,8 +489,8 @@ func (a *App) PickAndValidateConnector() (string, error) {
 }
 
 // ValidateConnectorPath 校验指定路径的 zip（CLI/调试用）
-func (a *App) ValidateConnectorPath(path string) string {
-	rep := ValidateConnectorZip(path)
+func (a *App) ValidateConnectorPath(path, spec string) string {
+	rep := ValidateConnectorZipWithSpec(path, NormalizeSpec(spec))
 	a.mu.Lock()
 	a.lastConnector = rep
 	a.mu.Unlock()

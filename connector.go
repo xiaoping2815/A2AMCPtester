@@ -1,10 +1,14 @@
 package main
 
-// WorkBuddy Connector 交付规范校验器
+// Connector 交付包校验器（多规范）
 //
-// 依据 https://open.workbuddy.cn/docs/connector 实现离线校验：
-// 上传 Connector zip 包，逐项检查包结构、元信息、连接配置、凭证表单、
-// Skill 文档、服务端授权配置、安全要求与版本兼容性。
+// 支持两套规范，通过 Spec 切换：
+//   - WorkBuddy  https://open.workbuddy.cn/docs/connector
+//   - TA         TeleAgent Connector 第三方开发者对接规范 v1.0
+//
+// 公共部分（zip 解析、顶层目录剥离、图标基础校验、安全扫描、评分与报告）
+// 在本文件；规范差异（字段命名、必填项、枚举、版本字段）在
+// connector_workbuddy.go / connector_ta.go 中实现。
 //
 // 全部在本地解析，不上传任何文件。
 
@@ -43,10 +47,40 @@ type ConnectorFile struct {
 	Size int64  `json:"size"`
 }
 
+// ConnectorSpec 规范类型
+type ConnectorSpec string
+
+const (
+	SpecWorkBuddy ConnectorSpec = "workbuddy"
+	SpecTA        ConnectorSpec = "ta"
+)
+
+func (s ConnectorSpec) Label() string {
+	switch s {
+	case SpecTA:
+		return "TeleAgent（TA）"
+	case SpecWorkBuddy:
+		return "WorkBuddy"
+	default:
+		return string(s)
+	}
+}
+
+// NormalizeSpec 归一化外部传入的规范标识
+func NormalizeSpec(s string) ConnectorSpec {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "ta", "teleagent", "电信":
+		return SpecTA
+	default:
+		return SpecWorkBuddy
+	}
+}
+
 type ConnectorReport struct {
 	OK       bool             `json:"ok"`
+	Spec     ConnectorSpec    `json:"spec"`   // 使用的规范
 	Score    int              `json:"score"`  // 0-100
-	Scheme   string           `json:"scheme"` // mcp / cli / unknown
+	Scheme   string           `json:"scheme"` // mcp / cli / skill-only / unknown
 	Source   string           `json:"source"`
 	AppName  string           `json:"app_name"`
 	Version  string           `json:"version"`
@@ -58,36 +92,48 @@ type ConnectorReport struct {
 	Errors   int              `json:"errors"`
 }
 
-// 规范中的版本要求（特性 → 最低 WorkBuddy 版本）
-var featureMinVersions = map[string]string{
-	"cli.type":             "4.20.0",
-	"server-side":          "4.20.0",
-	"cli.unAuth":           "4.20.0",
-	"cli.runtime":          "4.22.0",
-	"cli.env":              "4.22.0",
-	"cli.authWaitForExit":  "4.22.0",
-	"cli.authQrModal":      "4.22.0",
-	"cli.authSuppressBrowser": "4.22.8",
-	"mcp.cwd":              "4.22.15",
-	"mcp.disabledTools":    "4.22.15",
-	"token":                "4.23.0",
-	"meta.name_zh":         "4.24.0",
-	"meta.examples":        "4.24.0",
-	"cli.statusMatchJson":  "4.24.0",
-	"cli.versionCheck":     "4.24.0",
-	"cli.authMultiStep":    "4.24.0",
-	"server_auth":          "4.24.0",
-	"cli.authDeviceFlow":   "5.0.0",
-	"cli.python":           "5.0.0",
-	"mcp.runtime":          "5.0.0",
-	"meta.name_map":        "5.2.0",
+// specRules 一套规范的全部差异规则，由各规范文件填充
+type specRules struct {
+	// 中文字段后缀："_zh"（WorkBuddy）或 "_cn"（TA）
+	LocaleSuffix string
+	// 版本字段名：minWorkbuddyVersion / minTeleagentVersion
+	MinVersionField string
+	MaxVersionField string
+	// 允许的 type 取值
+	AllowedTypes []string
+	// 允许的 auth_mode 取值（空字符串代表"省略"）
+	AllowedAuthModes []string
+	// 是否要求 mcpServers 的 key 必须等于 source
+	ServerKeyMustEqualSource bool
+	// 是否要求 zip 顶层目录名必须等于 source
+	DirMustEqualSource bool
+	// 是否禁止未在规范中定义的私有字段
+	ForbidUnknownFields bool
+	// 特性 → 最低版本（版本兼容检查用）
+	FeatureMinVersions map[string]string
+	// 阻断性的特性集合（未在此集合的特性仅提示）
+	StrictFeatures map[string]bool
+	// 规范中文名，用于报告
+	DisplayName string
+}
+
+func rulesFor(spec ConnectorSpec) *specRules {
+	if spec == SpecTA {
+		return taRules()
+	}
+	return workbuddyRules()
 }
 
 // ─── 入口 ──────────────────────────────────────────────────────────────────
 
-// ValidateConnectorZip 校验一个 Connector 包（zip）。
+// ValidateConnectorZip 使用默认规范（WorkBuddy）校验
 func ValidateConnectorZip(zipPath string) *ConnectorReport {
-	rep := &ConnectorReport{ZipPath: zipPath, Scheme: "unknown"}
+	return ValidateConnectorZipWithSpec(zipPath, SpecWorkBuddy)
+}
+
+// ValidateConnectorZipWithSpec 按指定规范校验一个 Connector 包（zip）。
+func ValidateConnectorZipWithSpec(zipPath string, spec ConnectorSpec) *ConnectorReport {
+	rep := &ConnectorReport{ZipPath: zipPath, Scheme: "unknown", Spec: spec}
 
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
@@ -132,8 +178,10 @@ func ValidateConnectorZip(zipPath string) *ConnectorReport {
 		return rep
 	}
 
+	rules := rulesFor(spec)
+
 	// 2. 元信息
-	meta := validateConnectorMeta(metaRaw, rep)
+	meta := validateConnectorMeta(metaRaw, rep, rules)
 
 	// 3. 方案判定
 	hasMCP := files["mcp.json"] != nil
@@ -147,9 +195,14 @@ func ValidateConnectorZip(zipPath string) *ConnectorReport {
 	} else if hasCLI {
 		rep.Scheme = "cli"
 	} else {
-		rep.add(LevelError, "STRUCT-06", "mcp.json / cli.json",
-			"缺少连接配置文件",
-			"MCP 方案需提供 mcp.json，CLI 方案需提供 cli.json")
+		// TA 规范允许 type: skill-only（纯 Skill，无 MCP/CLI 配置）
+		if meta != nil && stringVal(meta, "type") == "skill-only" {
+			rep.Scheme = "skill-only"
+		} else {
+			rep.add(LevelError, "STRUCT-06", "mcp.json / cli.json",
+				"缺少连接配置文件",
+				"MCP 方案需提供 mcp.json，CLI 方案需提供 cli.json")
+		}
 	}
 
 	// 与 type 交叉校验
@@ -165,26 +218,47 @@ func ValidateConnectorZip(zipPath string) *ConnectorReport {
 		}
 	}
 
+	// 3.5 目录名必须等于 source（TA 规范）
+	if rules.DirMustEqualSource && root != "" && meta != nil {
+		dirName := strings.TrimSuffix(root, "/")
+		src := stringVal(meta, "source")
+		if src != "" && dirName != src {
+			rep.add(LevelError, "STRUCT-07", root,
+				fmt.Sprintf("zip 顶层目录名 %q 与 source %q 不一致", dirName, src),
+				"规范要求提交目录名必须等于 source（如 "+src+"/）")
+		}
+	}
+
 	// 4. 方案专项校验
 	switch rep.Scheme {
 	case "mcp":
-		validateMCPConfig(files, rep, meta)
+		validateMCPConfig(files, rep, meta, rules)
 	case "cli":
-		validateCLIConfig(files, rep, meta)
+		validateCLIConfig(files, rep, meta, rules)
+	case "skill-only":
+		// 纯 Skill 包：仅需 skills/ 下至少一个 SKILL.md
+		validateSkills(files, rep, rep.Scheme, rules)
 	}
 
 	// 5. 图标
 	validateIcon(files, rep)
 
-	// 6. Skill
-	validateSkills(files, rep, rep.Scheme)
+	// 6. Skill（mcp/cli 方案）
+	if rep.Scheme != "skill-only" {
+		validateSkills(files, rep, rep.Scheme, rules)
+	}
 
 	// 7. 安全扫描
 	scanSecrets(files, rep)
 
 	// 8. 版本兼容性
 	if meta != nil {
-		validateVersionCompat(meta, files, rep)
+		validateVersionCompat(meta, files, rep, rules)
+	}
+
+	// 9. 私有字段检查（TA 规范禁止规范外字段）
+	if rules.ForbidUnknownFields && meta != nil {
+		validateUnknownFields(meta, rep, spec)
 	}
 
 	rep.finish()
@@ -319,32 +393,52 @@ var kebabRe = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
 var sourceRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 var semverRe = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
 
-func validateConnectorMeta(meta map[string]interface{}, rep *ConnectorReport) map[string]interface{} {
+func validateConnectorMeta(meta map[string]interface{}, rep *ConnectorReport, rules *specRules) map[string]interface{} {
 	rep.AppName = stringVal(meta, "name")
 	rep.Source = stringVal(meta, "source")
 	rep.Version = stringVal(meta, "version")
 
 	// 只校验「字段是否存在且类型为字符串」，内容允许为空
 	// （按产品口径：做格式校验，字段内容允许为空）
-	stringFields := map[string]string{
-		"name":           "Connector 显示名称",
-		"name_en":        "英文显示名称",
-		"description":    "默认描述",
-		"description_zh": "中文描述",
-		"description_en": "英文描述",
-		"source":         "Connector 唯一标识",
+	stringFields := []struct{ field, desc string }{
+		{"name", "显示名称"},
+		{"description", "默认描述"},
+		{"source", "Connector 唯一标识"},
 	}
-	for field, desc := range stringFields {
-		v, exists := meta[field]
+	// 中文字段名按规范前缀拼接（WorkBuddy: _zh，TA: _cn）
+	suffix := rules.LocaleSuffix
+	if suffix != "" {
+		stringFields = append(stringFields,
+			struct{ field, desc string }{"name" + suffix, "中文显示名称"},
+			struct{ field, desc string }{"description" + suffix, "中文描述"},
+		)
+	}
+	for _, sf := range stringFields {
+		v, exists := meta[sf.field]
 		if !exists {
-			rep.add(LevelError, "META-01", field, "缺少字段 "+field+"（"+desc+"）",
-				"在 connector-meta.json 中补充 "+field+"，内容可为空")
+			rep.add(LevelError, "META-01", sf.field, "缺少字段 "+sf.field+"（"+sf.desc+"）",
+				"在 connector-meta.json 中补充 "+sf.field+"，内容可为空")
 			continue
 		}
 		if _, ok := v.(string); !ok {
-			rep.add(LevelError, "META-01", field,
-				"字段 "+field+" 类型应为 string",
+			rep.add(LevelError, "META-01", sf.field,
+				"字段 "+sf.field+" 类型应为 string",
 				"改为字符串类型")
+		}
+	}
+
+	// 规范的英文标示字段（WorkBuddy 用 name_en/description_en，TA 用 name/description 本身）
+	if rep.Spec == SpecWorkBuddy {
+		for _, f := range []string{"name_en", "description_en"} {
+			v, exists := meta[f]
+			if !exists {
+				rep.add(LevelError, "META-01", f, "缺少字段 "+f,
+					"在 connector-meta.json 中补充 "+f+"，内容可为空")
+				continue
+			}
+			if _, ok := v.(string); !ok {
+				rep.add(LevelError, "META-01", f, "字段 "+f+" 类型应为 string", "改为字符串类型")
+			}
 		}
 	}
 
@@ -371,7 +465,11 @@ func validateConnectorMeta(meta map[string]interface{}, rep *ConnectorReport) ma
 	}
 
 	// description 长度：仅提示，不阻断（内容允许为空）
-	for _, f := range []string{"description_zh", "description_en", "description"} {
+	descFields := []string{"description"}
+	if suffix != "" {
+		descFields = append(descFields, "description"+suffix)
+	}
+	for _, f := range descFields {
 		if d := stringVal(meta, f); d != "" {
 			cnt := len([]rune(d))
 			if cnt < 20 || cnt > 100 {
@@ -383,10 +481,22 @@ func validateConnectorMeta(meta map[string]interface{}, rep *ConnectorReport) ma
 	}
 
 	// examples：只校验类型（数组）与元素类型（字符串），允许为空数组
-	for _, key := range []string{"examples_zh", "examples_en"} {
+	// WorkBuddy 用 examples_zh / examples_en；TA 用 examples / examples_cn
+	var exKeys []string
+	if rep.Spec == SpecTA {
+		exKeys = []string{"examples", "examples_cn"}
+	} else {
+		exKeys = []string{"examples_zh", "examples_en"}
+	}
+	for _, key := range exKeys {
 		v, exists := meta[key]
 		if !exists {
-			continue // 非必填
+			// TA 规范要求 examples 必填；WorkBuddy 侧降为可选
+			if rep.Spec == SpecTA {
+				rep.add(LevelError, "META-05", key, "缺少字段 "+key,
+					"补充该字段，可为空数组")
+			}
+			continue
 		}
 		arr, ok := v.([]interface{})
 		if !ok {
@@ -408,6 +518,19 @@ func validateConnectorMeta(meta map[string]interface{}, rep *ConnectorReport) ma
 		}
 	}
 
+	// 多语言字段禁止写成对象（TA 规范明确禁止，会导致老客户端渲染失败）
+	if rep.Spec == SpecTA {
+		for _, base := range []string{"name", "description", "title", "docLabel"} {
+			if v, exists := meta[base]; exists {
+				if _, isObj := v.(map[string]interface{}); isObj {
+					rep.add(LevelError, "META-10", base,
+						"字段 "+base+" 被写成了对象",
+						"多语言请用 "+base+"（英文）+ "+base+"_cn（中文）平行字段，禁止对象写法")
+				}
+			}
+		}
+	}
+
 	// version 语义化（未填写不报错，允许为空）
 	if v := stringVal(meta, "version"); v != "" {
 		if !semverRe.MatchString(v) {
@@ -419,17 +542,44 @@ func validateConnectorMeta(meta map[string]interface{}, rep *ConnectorReport) ma
 
 	// auth_mode 取值
 	if am := stringVal(meta, "auth_mode"); am != "" {
-		if am != "server-side" && am != "token" {
+		allowed := false
+		for _, a := range rules.AllowedAuthModes {
+			if am == a {
+				allowed = true
+			}
+		}
+		if !allowed {
+			hint := "仅支持省略（无需认证）、\"server-side\"、\"token\""
+			if rep.Spec == SpecTA {
+				hint = "仅支持省略（走 MCP 原生 OAuth / 无认证）或 \"token\"；TA 规范不使用 server-side"
+			}
 			rep.add(LevelError, "META-07", "auth_mode",
-				fmt.Sprintf("auth_mode %q 非法", am),
-				"仅支持省略（无需认证）、\"server-side\"、\"token\"")
+				fmt.Sprintf("auth_mode %q 非法", am), hint)
 		}
 	}
 
 	// type 取值
-	if t := stringVal(meta, "type"); t != "" && t != "mcp" && t != "cli" {
-		rep.add(LevelError, "META-08", "type",
-			fmt.Sprintf("type %q 非法", t), "仅支持 \"mcp\"（默认）或 \"cli\"")
+	if t := stringVal(meta, "type"); t != "" {
+		allowed := false
+		for _, a := range rules.AllowedTypes {
+			if t == a {
+				allowed = true
+			}
+		}
+		if !allowed {
+			rep.add(LevelError, "META-08", "type",
+				fmt.Sprintf("type %q 非法", t),
+				"仅支持 "+strings.Join(rules.AllowedTypes, " / "))
+		}
+	}
+
+	// TA 规范：server_auth 不属于本规范，出现即提示移除
+	if rep.Spec == SpecTA {
+		if _, exists := meta["server_auth"]; exists {
+			rep.add(LevelWarn, "META-11", "server_auth",
+				"server_auth 是 WorkBuddy 规范的字段，TA 规范不使用",
+				"TA 规范下 OAuth 由客户端内置 OAuth Manager 处理，无需声明 server_auth；如按 TA 提交请移除该字段")
+		}
 	}
 
 	return meta
@@ -437,7 +587,7 @@ func validateConnectorMeta(meta map[string]interface{}, rep *ConnectorReport) ma
 
 // ─── 2. mcp.json ──────────────────────────────────────────────────────────
 
-func validateMCPConfig(files map[string]*zip.File, rep *ConnectorReport, meta map[string]interface{}) {
+func validateMCPConfig(files map[string]*zip.File, rep *ConnectorReport, meta map[string]interface{}, rules *specRules) {
 	raw := readZipJSON(files, "mcp.json", rep)
 	if raw == nil {
 		return
@@ -470,6 +620,14 @@ func validateMCPConfig(files map[string]*zip.File, rep *ConnectorReport, meta ma
 			rep.add(LevelWarn, "MCP-04", key,
 				fmt.Sprintf("Server key %q 不是 kebab-case", key),
 				"建议与 source 一致，使用小写字母和连字符")
+		}
+		// TA 规范要求 mcpServers 的 key 必须等于 source
+		if rules.ServerKeyMustEqualSource && meta != nil {
+			if src := stringVal(meta, "source"); src != "" && key != src {
+				rep.add(LevelError, "MCP-11", key,
+					fmt.Sprintf("Server key %q 与 source %q 不一致", key, src),
+					"TA 规范要求 MCP Server key 必须与 source 完全一致")
+			}
 		}
 
 		typ := stringVal(cfg, "type")
@@ -558,10 +716,10 @@ func validateMCPConfig(files map[string]*zip.File, rep *ConnectorReport, meta ma
 
 	// token 模式：占位符与 token-schema 一致性
 	if stringVal(meta, "auth_mode") == "token" {
-		validateTokenMode(files, rep, raw)
+		validateTokenMode(files, rep, raw, rules)
 	}
 
-	// server-side 模式：server_auth 校验
+	// server-side 模式：server_auth 校验（仅 WorkBuddy 规范使用该字段）
 	if stringVal(meta, "auth_mode") == "server-side" {
 		validateServerAuth(meta, rep, raw)
 	}
@@ -571,7 +729,7 @@ func validateMCPConfig(files map[string]*zip.File, rep *ConnectorReport, meta ma
 
 var placeholderRe = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
 
-func validateTokenMode(files map[string]*zip.File, rep *ConnectorReport, mcpRaw map[string]interface{}) {
+func validateTokenMode(files map[string]*zip.File, rep *ConnectorReport, mcpRaw map[string]interface{}, rules *specRules) {
 	schema := readZipJSON(files, "token-schema.json", rep)
 	if schema == nil {
 		return
@@ -818,7 +976,7 @@ func validateServerAuth(meta map[string]interface{}, rep *ConnectorReport, mcpRa
 
 var platforms = []string{"darwin", "linux", "win32"}
 
-func validateCLIConfig(files map[string]*zip.File, rep *ConnectorReport, meta map[string]interface{}) {
+func validateCLIConfig(files map[string]*zip.File, rep *ConnectorReport, meta map[string]interface{}, rules *specRules) {
 	raw := readZipJSON(files, "cli.json", rep)
 	if raw == nil {
 		return
@@ -1087,7 +1245,7 @@ func validateIcon(files map[string]*zip.File, rep *ConnectorReport) {
 
 // ─── 7. SKILL.md ──────────────────────────────────────────────────────────
 
-func validateSkills(files map[string]*zip.File, rep *ConnectorReport, scheme string) {
+func validateSkills(files map[string]*zip.File, rep *ConnectorReport, scheme string, rules *specRules) {
 	var skillPaths []string
 	for p := range files {
 		if strings.HasPrefix(p, "skills/") && strings.HasSuffix(p, "/SKILL.md") {
@@ -1097,11 +1255,16 @@ func validateSkills(files map[string]*zip.File, rep *ConnectorReport, scheme str
 	sort.Strings(skillPaths)
 
 	if len(skillPaths) == 0 {
-		if scheme == "cli" {
+		switch scheme {
+		case "cli":
 			rep.add(LevelError, "SKILL-01", "skills/",
 				"CLI 方案缺少 Skill 文档",
 				"CLI 无标准工具描述协议，必须提供 skills/{name}/SKILL.md 指导 AI 使用命令")
-		} else {
+		case "skill-only":
+			rep.add(LevelError, "SKILL-01", "skills/",
+				"skill-only 类型必须提供 Skill 文档",
+				"该类型不含 mcp.json / cli.json，全部能力由 skills/{name}/SKILL.md 承载")
+		default:
 			rep.add(LevelWarn, "SKILL-01", "skills/",
 				"未提供 Skill 文档（MCP 方案为可选）",
 				"建议编写 skills/{name}/SKILL.md，说明工具用途与参数，便于 AI 理解")
@@ -1115,14 +1278,15 @@ func validateSkills(files map[string]*zip.File, rep *ConnectorReport, scheme str
 			continue
 		}
 		content := string(raw)
-		// 目录名与文件名规范
+		// 目录名与文件名规范（TA 允许 skills/SKILL.md 这种无子目录的单 Skill 布局）
 		dir := strings.TrimSuffix(strings.TrimPrefix(p, "skills/"), "/SKILL.md")
-		if dir == "" || strings.Contains(dir, "/") {
+		isRootSkill := dir == "" || dir == "SKILL.md"
+		if strings.Contains(dir, "/") {
 			rep.add(LevelWarn, "SKILL-02", p,
 				"Skill 应直接位于 skills/{skill-name}/ 下",
 				"避免多层嵌套")
 		}
-		if !kebabRe.MatchString(dir) {
+		if !isRootSkill && !kebabRe.MatchString(dir) {
 			rep.add(LevelWarn, "SKILL-02", p,
 				fmt.Sprintf("Skill 目录名 %q 不是 kebab-case", dir),
 				"使用小写字母和连字符，如 qq-mail-skill")
@@ -1290,24 +1454,14 @@ func hasHighEntropy(s string) bool {
 
 // ─── 9. 版本兼容性 ────────────────────────────────────────────────────────
 
-func validateVersionCompat(meta map[string]interface{}, files map[string]*zip.File, rep *ConnectorReport) {
+func validateVersionCompat(meta map[string]interface{}, files map[string]*zip.File, rep *ConnectorReport, rules *specRules) {
 	// 根据实际使用的特性推算所需最低版本。
-	// 说明：规范「版本兼容性」速查表把 name_zh/examples 标为 4.24.0，
-	// 但「字段详解」又把它们标为基础字段，二者存在矛盾；且官方示例本身
-	// 未声明 minWorkbuddyVersion。因此对纯文案类特性只做提示，不作为阻断。
-	strictFeatures := map[string]bool{
-		"token":              true,
-		"server_auth":        true,
-		"cli.runtime":        true,
-		"cli.python":         true,
-		"cli.authDeviceFlow": true,
-		"cli.authMultiStep":  true,
-		"cli.versionCheck":   true,
-		"cli.statusMatchJson": true,
-		"cli.authSuppressBrowser": true,
-		"mcp.runtime":        true,
-		"meta.name_map":      true,
-	}
+	// WorkBuddy：规范「版本兼容性」速查表把 name_zh/examples 标为 4.24.0，
+	// 但「字段详解」又标为基础字段，二者矛盾；官方示例本身也未声明。因此
+	// 对纯文案类特性只做提示，不作为阻断。
+	// TA：v3.0.0 起全量支持本规范所有字段，通常无需声明。
+	strictFeatures := rules.StrictFeatures
+	minVersions := rules.FeatureMinVersions
 
 	need := ""
 	needStrict := ""
@@ -1323,10 +1477,10 @@ func validateVersionCompat(meta map[string]interface{}, files map[string]*zip.Fi
 		case "server-side":
 			features["server_auth"] = true
 		}
-		if meta["name_zh"] != nil || meta["name_en"] != nil {
+		if meta["name_zh"] != nil || meta["name_cn"] != nil {
 			features["meta.name_zh"] = true
 		}
-		if meta["examples_zh"] != nil || meta["examples_en"] != nil {
+		if meta["examples_zh"] != nil || meta["examples_cn"] != nil {
 			features["meta.examples"] = true
 		}
 		if meta["name_map"] != nil || meta["description_map"] != nil {
@@ -1338,7 +1492,7 @@ func validateVersionCompat(meta map[string]interface{}, files map[string]*zip.Fi
 	}
 
 	for f := range features {
-		v, ok := featureMinVersions[f]
+		v, ok := minVersions[f]
 		if !ok {
 			continue
 		}
@@ -1351,18 +1505,20 @@ func validateVersionCompat(meta map[string]interface{}, files map[string]*zip.Fi
 	}
 	usedFeatures = map[string]bool{} // 重置，避免跨次污染
 
-	declared := stringVal(meta, "minWorkbuddyVersion")
+	minField := rules.MinVersionField
+	maxField := rules.MaxVersionField
+	declared := stringVal(meta, minField)
 
 	// 无阻断性特性时，只对文案类字段给出提示
 	if needStrict == "" {
 		if declared != "" && !semverRe.MatchString(declared) {
-			rep.add(LevelError, "VER-01", "minWorkbuddyVersion",
-				"minWorkbuddyVersion 不是语义化版本号", "格式如 \"4.24.0\"")
+			rep.add(LevelError, "VER-01", minField,
+				minField+" 不是语义化版本号", "格式如 \"4.24.0\"")
 			return
 		}
 		if declared == "" && need != "" {
-			rep.add(LevelInfo, "VER-05", "minWorkbuddyVersion",
-				fmt.Sprintf("包内使用了 name_zh / examples 等字段（速查表标注需 v%s+），未声明 minWorkbuddyVersion", need),
+			rep.add(LevelInfo, "VER-05", minField,
+				fmt.Sprintf("包内使用了多语言/示例等字段（速查表标注需 v%s+），未声明 %s", need, minField),
 				"这些字段在「字段详解」中标注为基础字段，通常可省略；如面向较新客户端可声明 \""+need+"\"")
 		}
 		return
@@ -1370,28 +1526,28 @@ func validateVersionCompat(meta map[string]interface{}, files map[string]*zip.Fi
 
 	if declared == "" {
 		// 未声明不阻断（允许留空），仅提示
-		rep.add(LevelInfo, "VER-02", "minWorkbuddyVersion",
-			fmt.Sprintf("使用了需要 v%s+ 的特性，但未声明 minWorkbuddyVersion", needStrict),
-			fmt.Sprintf("如面向较新客户端，可在 connector-meta.json 添加 \"minWorkbuddyVersion\": \"%s\"", needStrict))
+		rep.add(LevelInfo, "VER-02", minField,
+			fmt.Sprintf("使用了需要 v%s+ 的特性，但未声明 %s", needStrict, minField),
+			fmt.Sprintf("如面向较新客户端，可在 connector-meta.json 添加 \"%s\": \"%s\"", minField, needStrict))
 		return
 	}
 	if !semverRe.MatchString(declared) {
-		rep.add(LevelError, "VER-01", "minWorkbuddyVersion",
-			"minWorkbuddyVersion 不是语义化版本号", "格式如 \"4.24.0\"")
+		rep.add(LevelError, "VER-01", minField,
+			minField+" 不是语义化版本号", "格式如 \"4.24.0\"")
 		return
 	}
 	if compareSemver(declared, needStrict) < 0 {
-		rep.add(LevelError, "VER-03", "minWorkbuddyVersion",
+		rep.add(LevelError, "VER-03", minField,
 			fmt.Sprintf("声明 %s，但使用的特性要求至少 %s", declared, needStrict),
 			fmt.Sprintf("改为 \"%s\" 或更高", needStrict))
 	}
-	if mv := stringVal(meta, "maxWorkbuddyVersion"); mv != "" {
+	if mv := stringVal(meta, maxField); mv != "" {
 		if !semverRe.MatchString(mv) {
-			rep.add(LevelWarn, "VER-01", "maxWorkbuddyVersion",
-				"maxWorkbuddyVersion 不是语义化版本号", "格式如 \"5.9.9\"")
+			rep.add(LevelWarn, "VER-01", maxField,
+				maxField+" 不是语义化版本号", "格式如 \"5.9.9\"")
 		} else if compareSemver(mv, declared) < 0 {
-			rep.add(LevelError, "VER-04", "maxWorkbuddyVersion",
-				"maxWorkbuddyVersion 小于 minWorkbuddyVersion", "修正版本区间")
+			rep.add(LevelError, "VER-04", maxField,
+				maxField+" 小于 "+minField, "修正版本区间")
 		}
 	}
 }
@@ -1424,6 +1580,7 @@ func (r *ConnectorReport) FormatReport() string {
 	var b strings.Builder
 	b.WriteString("════════ Connector 包校验报告 ════════\n")
 	b.WriteString(fmt.Sprintf("文件: %s\n", r.ZipPath))
+	b.WriteString(fmt.Sprintf("规范: %s\n", r.Spec.Label()))
 	b.WriteString(fmt.Sprintf("方案: %s    source: %s    name: %s    version: %s\n",
 		schemeLabel(r.Scheme), orDash(r.Source), orDash(r.AppName), orDash(r.Version)))
 	b.WriteString(fmt.Sprintf("评分: %d/100    错误: %d    警告: %d\n", r.Score, r.Errors, r.Warnings))
@@ -1468,6 +1625,8 @@ func schemeLabel(s string) string {
 		return "MCP + Skill"
 	case "cli":
 		return "CLI + Skill"
+	case "skill-only":
+		return "Skill Only"
 	default:
 		return "无法判定"
 	}

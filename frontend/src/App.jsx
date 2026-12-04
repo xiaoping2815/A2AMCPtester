@@ -509,11 +509,12 @@ function OpenAIPage({ config, onSave }) {
 function ConnectorPage() {
   const [loading, setLoading] = useState(false)
   const [report, setReport] = useState(null)
+  const [spec, setSpec] = useState('workbuddy')
 
   const pickAndValidate = async () => {
     setLoading(true)
     try {
-      const msg = await call('PickAndValidateConnector')
+      const msg = await call('PickAndValidateConnector', spec)
       if (!msg) { setLoading(false); return } // 用户取消
       const rep = await call('GetConnectorReport')
       if (rep && typeof rep === 'object') setReport(rep)
@@ -544,31 +545,42 @@ function ConnectorPage() {
   ]
 
   const scoreColor = !report ? '#8b95a5' : report.score >= 90 ? '#10b981' : report.score >= 60 ? '#f59e0b' : '#ef4444'
+  const specLabel = (s) => s === 'ta' ? 'TeleAgent（TA）' : 'WorkBuddy'
 
   return (
     <div>
       <Card size="small" style={{ marginBottom: 16 }}>
         <Space direction="vertical" size="small" style={{ width: '100%' }}>
-          <Space wrap>
+          <Space wrap align="center">
+            <Text strong style={{ fontSize: 13 }}>规范类型：</Text>
+            <Select
+              value={spec}
+              onChange={setSpec}
+              style={{ width: 180 }}
+              options={[
+                { value: 'workbuddy', label: 'WorkBuddy' },
+                { value: 'ta', label: 'TeleAgent（TA）' },
+              ]}
+            />
             <Button type="primary" icon={<FolderOpenOutlined />} loading={loading} onClick={pickAndValidate}>
               选择 Connector 包（.zip）
             </Button>
-            {report && (
-              <Text type="secondary" style={{ fontSize: 12 }}>
-                {report.zip_path}
-              </Text>
-            )}
           </Space>
+          {report && (
+            <Text type="secondary" style={{ fontSize: 12 }}>{report.zip_path}</Text>
+          )}
           <Text type="secondary" style={{ fontSize: 12 }}>
-            按 WorkBuddy 开放平台《连接器》交付规范校验：包结构、元信息、MCP/CLI 配置、凭证表单、
-            Skill 文档、服务端授权、安全要求与版本兼容性。全部本地解析，不上传任何文件。
+            {spec === 'ta'
+              ? '按《TeleAgent Connector 第三方开发者对接规范 v1.0》校验：_cn 中文后缀、auth_mode 仅 token、服务端 OAuth 由客户端托管、目录名与 Server key 必须等于 source。'
+              : '按 WorkBuddy 开放平台《连接器》规范校验：_zh 中文后缀、支持 server-side OAuth 与 server_auth、DCR/PKCE 端点要求。'}
+            只做格式校验，字段内容允许为空。全部本地解析，不上传任何文件。
           </Text>
         </Space>
       </Card>
 
       {!report && (
         <Card size="small">
-          <Empty description="尚未校验，点击上方按钮选择 zip 包" />
+          <Empty description="尚未校验，选择规范类型后点击上方按钮选择 zip 包" />
         </Card>
       )}
 
@@ -590,7 +602,8 @@ function ConnectorPage() {
                   </Tag>
                   <Tag color="red">阻断 {report.errors}</Tag>
                   <Tag color="orange">警告 {report.warnings}</Tag>
-                  <Tag color="blue">{report.scheme === 'mcp' ? 'MCP + Skill' : report.scheme === 'cli' ? 'CLI + Skill' : '未知方案'}</Tag>
+                  <Tag color="blue">{report.spec === 'ta' ? 'TA 规范' : 'WorkBuddy 规范'}</Tag>
+                  <Tag>{report.scheme === 'mcp' ? 'MCP + Skill' : report.scheme === 'cli' ? 'CLI + Skill' : report.scheme === 'skill-only' ? 'Skill Only' : '未知方案'}</Tag>
                 </Space>
                 <div style={{ marginTop: 8, fontSize: 13 }}>
                   <Text strong>{report.app_name || '-'}</Text>

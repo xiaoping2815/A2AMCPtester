@@ -13,7 +13,7 @@
 | MCP 测试 | `initialize` 握手、版本协商与回退、capabilities 判断、tools/resources/prompts 分页拉全、`tools/call` 试调用 |
 | **MCP OAuth** | **完整授权链路：401 探测 → RFC 9728 资源元数据 → RFC 8414 授权服务器元数据 → RFC 7591 动态注册(DCR) → RFC 7636 PKCE(S256) → 授权码换 token → 自动刷新** |
 | A2A 测试 | Agent Card 发现、`message/send`、`message/stream`（含状态序列） |
-| **连接器校验** | **上传 WorkBuddy Connector zip，按开放平台交付规范离线校验：包结构、元信息、MCP/CLI 配置、凭证表单、Skill 文档、服务端授权、安全扫描、版本兼容性** |
+| **连接器校验** | **支持 WorkBuddy / TeleAgent(TA) 两套规范**，上传 Connector zip 离线校验：包结构、元信息、MCP/CLI 配置、凭证表单、Skill 文档、安全扫描、版本兼容性 |
 | 凭据 | Bearer（支持 `env:变量名` 引用）、OAuth 授权（凭据持久化到配置） |
 | 环境 | `profile`（dev/pre/prod）常驻显示，生产环境执行需二次确认 |
 | 报告 | 单文件 HTML（亮色 CSS，KPI + 汇总 + 明细） |
@@ -21,34 +21,58 @@
 
 ## 连接器（Connector）包校验
 
-按 [WorkBuddy 开放平台《连接器》规范](https://open.workbuddy.cn/docs/connector) 校验待提交的 Connector 包。**全部本地解析，不上传任何文件。**
+支持两套交付规范，在页面顶部选择规范类型后上传 zip 即可。**全部本地解析，不上传任何文件。**
 
-在「连接器」页选择 zip 包即可，也可用命令行：
+| 规范 | 依据文档 | 适用 |
+|---|---|---|
+| **WorkBuddy** | [open.workbuddy.cn/docs/connector](https://open.workbuddy.cn/docs/connector) | WorkBuddy / CodeBuddy 生态 |
+| **TeleAgent（TA）** | 《TeleAgent Connector 第三方开发者对接规范》v1.0 | TeleAgent 应用连接专区 |
+
+命令行：
 
 ```bash
-a2amcp-tester --cli connector ./my-connector.zip
+a2amcp-tester --cli connector ./my-connector.zip                 # 默认 WorkBuddy 规范
+a2amcp-tester --cli connector ./my-connector.zip --spec ta       # 按 TA 规范
 ```
 
 输出评分（0-100）、阻断性问题、警告与修复建议；有阻断问题时 CLI 退出码为 1，可直接接入提交流水线。
 
 > **校验口径：只做格式校验，字段内容允许为空。** 即检查「字段是否存在、类型是否正确、取值是否合法、跨文件引用是否一致」，不检查文案长度、是否填写了内容。例如 `"name": ""` 通过，`"name": 123` 报错；`url` 字段必须声明，但可以留空。
 
-**检查项**
+### 两套规范的关键差异
+
+工具会自动按所选规范切换判定，同一个包用不同规范校验会得到不同结论：
+
+| 维度 | WorkBuddy | TeleAgent（TA） |
+|---|---|---|
+| 中文字段后缀 | `_zh`（`name_zh`） | **`_cn`**（`name_cn`），原字段填英文 |
+| 英文标识字段 | 需 `name_en` / `description_en` | 原字段 `name` / `description` 即英文 |
+| 多语言写法 | 平行字段 | 平行字段，**禁止对象写法** `{"zh":..,"en":..}` |
+| `auth_mode` | 省略 / `server-side` / `token` | 省略 / **仅 `token`**（OAuth 由客户端内置托管） |
+| `server_auth` | server-side 时必填 | **不存在该字段**，出现即提示 |
+| 版本字段 | `minWorkbuddyVersion` | **`minTeleagentVersion`** |
+| `type` 取值 | `mcp` / `cli` | `mcp` / `cli` / **`skill-only`** |
+| 提交目录名 | 无强制要求 | **必须等于 `source`** |
+| MCP Server key | 建议同 source | **必须等于 `source`** |
+| 私有字段 | 未禁止 | **禁止规范外字段**（警告并要求移除） |
+| 版本兼容 | 特性→版本速查表 | v3.0.0 起全量支持，通常无需声明 |
+
+### 检查项
 
 | 类别 | 覆盖内容 |
 |---|---|
-| 包结构 | `connector-meta.json` 存在且为合法 JSON；`mcp.json`/`cli.json` 二选一；自动剥离 zip 顶层目录 |
-| 元信息 | 字段存在性与类型、`source` 命名（kebab-case）、`version` 语义化格式、`type`/`auth_mode` 枚举值、示例为字符串数组 |
-| MCP 配置 | 仅允许一个 Server、key 命名、传输类型枚举、按类型要求声明 `url`/`command` 字段、**强制 HTTPS**、`args`/`headers`/`env`/`timeout` 类型 |
-| CLI 配置 | `init`/`status`/`unAuth` 三平台字段结构、`type` 必须为 `cli`、`auth` 支持多步数组、`statusMatch` 与 `statusMatchJson` 互斥、`authQrModal` 与 `authDeviceFlow` 互斥、正则合法性 |
+| 包结构 | `connector-meta.json` 存在且为合法 JSON；`mcp.json`/`cli.json` 二选一；自动剥离 zip 顶层目录；TA 校验目录名=source |
+| 元信息 | 字段存在性与类型、中文字段后缀（`_zh`/`_cn`）、`source` 命名、`version` 语义化、`type`/`auth_mode` 枚举、示例为字符串数组、TA 多语言禁止对象写法与私有字段 |
+| MCP 配置 | 仅允许一个 Server、key 命名（TA 要求等于 source）、传输类型枚举、按类型要求声明 `url`/`command` 字段、**强制 HTTPS**、`args`/`headers`/`env`/`timeout` 类型 |
+| CLI 配置 | `init`/`status`/`unAuth` 三平台字段结构、`type` 必须为 `cli`、`auth` 支持多步数组、`statusMatch` 与 `statusMatchJson` 互斥、`authQrModal` 与 `authDeviceFlow` 互斥、正则合法性、禁止硬编码客户端目录 |
 | 凭证表单 | `token-schema.json` 顶层字段与 `fields[]` 结构、`type` 枚举、敏感字段必须 `password`、**`${VAR}` 占位符与 `fields[].key` 双向一致性** |
-| 服务端授权 | `mcp_oauth` 的 `server_url` 字段与 scopes；`oauth2_code` 的 `oauth2` / `provider_config` 字段结构；枚举取值；禁止填写系统维护字段（`scope`/`owner_id` 等） |
-| Skill 文档 | CLI 方案必须提供；frontmatter 含 `name`/`description` 键；目录 kebab-case |
+| 服务端授权 | 仅 WorkBuddy：`mcp_oauth` 的 `server_url`；`oauth2_code` 的 `oauth2` / `provider_config` 结构、枚举取值、禁止系统维护字段 |
+| Skill 文档 | CLI 方案必须提供；TA `skill-only` 必须提供；frontmatter 含 `name`/`description`；支持 `skills/SKILL.md` 单 Skill 布局 |
 | 图标 | `icon.svg`/`icon.png` 存在与有效性 |
 | 安全 | 私钥、AWS/GitHub/OpenAI/Slack Token、JWT、高熵密钥的字面量（自动放行 `${VAR}` 与示例占位符） |
-| 版本兼容 | 按所用特性推算 `minWorkbuddyVersion` 下限，检查声明是否满足；`max ≥ min` |
+| 版本兼容 | 按所选规范的版本字段与特性表推算下限；`max ≥ min` |
 
-> 规则编号（如 `META-02`、`MCP-08`、`TOK-07`、`SA-05`、`SEC-01`、`VER-03`）对应规范条目，便于对照修改。
+> 规则编号（如 `META-02`、`MCP-11`、`TOK-07`、`SA-05`、`SEC-01`、`VER-03`）对应规范条目，便于对照修改。
 >
 > 文案类建议（描述长度、示例数量、Skill 正文充实度、未声明最低版本）以 **提示（info）** 呈现，不影响评分与提交结论。
 
@@ -176,7 +200,7 @@ GUI 顶部「检查更新」会查 GitHub 最新 Release：
 | `--cli mcp <url>` | 测试单个 MCP Server |
 | `--cli a2a <url>` | 测试单个 A2A Agent |
 | `--cli oauth <url>` | 执行 OAuth 授权（发现→DCR→PKCE→换 token），可加 `--save` 写入配置 |
-| `--cli connector <zip>` | 校验 Connector 交付包，有阻断问题时退出码 1 |
+| `--cli connector <zip>` | 校验 Connector 交付包，`--spec workbuddy\|ta` 指定规范（默认 workbuddy） |
 | `--cli all` | 批量测试并导出 HTML 报告 |
 | `--cli report` | 批量测试并导出 HTML 报告 |
 | `--cli serve` | 以 MCP Server 形式常驻 |
@@ -203,12 +227,14 @@ GUI 顶部「检查更新」会查 GitHub 最新 Release：
 | `config.go` | AppConfig / AuthConfig / env 凭据 / 校验 |
 | `mcp.go` | MCP 版本协商 / capabilities / 分页 / tools/call / 报告 |
 | `oauth.go` | **OAuth 2.1 客户端：元数据发现 / DCR / PKCE / token 交换与刷新** |
-| `connector.go` | **Connector 交付包校验：结构 / 元信息 / 配置 / 凭证 / Skill / 安全 / 版本** |
+| `connector.go` | **Connector 校验引擎：结构 / 元信息 / 配置 / 凭证 / Skill / 安全 / 版本** |
+| `connector_workbuddy.go` | WorkBuddy 规范规则定义（`_zh`、server_auth、4.x 版本表） |
+| `connector_ta.go` | TeleAgent 规范规则定义（`_cn`、无 server_auth、skill-only、私有字段管控） |
 | `a2a.go` | A2A 卡片 / message/send / stream 状态序列 / 报告 |
 | `server.go` | 内置 MCP Server（net/http / 鉴权 / 限流 / 端口回退） |
 | `report.go` | HTML 报告渲染 / history |
 | `cli.go` | CLI 模式 |
-| `zz_regression_test.go` / `oauth_test.go` / `connector_test.go` | 回归测试（配置、服务、OAuth 全链路、Connector 规范） |
+| `zz_regression_test.go` / `oauth_test.go` / `connector_test.go` / `connector_ta_test.go` | 回归测试（配置、服务、OAuth 全链路、两套 Connector 规范） |
 | `frontend/dist/index.html` | 四页 UI（React + Ant Design） |
 
 ## 文档
