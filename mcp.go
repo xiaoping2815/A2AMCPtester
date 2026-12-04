@@ -116,6 +116,27 @@ func TestMCP(url, authHeader, versionPref string, versions []string) MCPResult {
 		resp.Body.Close()
 
 		if resp.StatusCode != 200 {
+			if resp.StatusCode == 401 || resp.StatusCode == 403 {
+				challenge := resp.Header.Get("WWW-Authenticate")
+				metaURL := parseResourceMetadata(challenge)
+				if authHeader == "" {
+					if metaURL != "" {
+						result.Log = append(result.Log, "❗ 需要 OAuth 授权（HTTP 401）")
+						result.Log = append(result.Log, "   resource_metadata: "+metaURL)
+						result.Log = append(result.Log, "   该服务是 OAuth 保护的 MCP，请先在界面点「OAuth 授权」完成登录")
+					} else {
+						result.Log = append(result.Log, "❗ 需要鉴权（HTTP 401），但未提供 resource_metadata")
+						result.Log = append(result.Log, "   请在配置中填写 Bearer Token，或尝试 OAuth 授权")
+					}
+				} else {
+					result.Log = append(result.Log, fmt.Sprintf("HTTP %d：凭据被拒绝（token 可能已过期）", resp.StatusCode))
+					if metaURL != "" {
+						result.Log = append(result.Log, "   可重新执行 OAuth 授权刷新凭据")
+					}
+				}
+				// 鉴权失败时不必再试其它协议版本，避免日志重复
+				break
+			}
 			result.Log = append(result.Log, fmt.Sprintf("HTTP %d（该版本不被接受或鉴权失败）", resp.StatusCode))
 			continue
 		}

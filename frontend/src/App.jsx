@@ -18,8 +18,17 @@ const call = async (m, ...a) => { try { return await Go[m](...a) } catch(e) { re
 const authLabel = (a) => {
   if (!a) return '无'
   if (a.type === 'bearer') return a.token ? 'Bearer' : 'Bearer(空)'
-  if (a.type === 'oauth') return a.access_token ? 'OAuth ✓' : 'OAuth'
+  if (a.type === 'oauth') return a.oauth?.access_token ? 'OAuth ✓' : 'OAuth(未授权)'
   return '无'
+}
+
+const copyText = async (t) => {
+  try {
+    await navigator.clipboard.writeText(t)
+    message.success('已复制')
+  } catch {
+    message.info('请手动选中复制')
+  }
 }
 
 export default function App() {
@@ -100,10 +109,14 @@ export default function App() {
 
 function MCPPage({ config, onRefresh }) {
   const [results, setResults] = useState({})
+  const [oauthStates, setOauthStates] = useState({})
   const [toolTarget, setToolTarget] = useState(null)
   const [toolForm] = Form.useForm()
   const [modalOpen, setModalOpen] = useState(false)
   const [form] = Form.useForm()
+  // OAuth 授权弹窗状态
+  const [oauthOpen, setOauthOpen] = useState(false)
+  const [oauthInfo, setOauthInfo] = useState({ state: 'idle', authURL: '', redirect: '', progress: '' })
 
   const serverList = config.mcp_servers || []
 
@@ -111,9 +124,31 @@ function MCPPage({ config, onRefresh }) {
     const r = {}
     for (const s of serverList) { r[s.id] = await call('GetResult', s.id) }
     setResults(r)
+    const o = {}
+    for (let i = 0; i < serverList.length; i++) {
+      o[serverList[i].id] = await call('GetOAuthStatus', i)
+    }
+    setOauthStates(o)
   }, [config])
 
   useEffect(() => { loadResults() }, [loadResults])
+
+  // 授权弹窗打开时轮询后端状态
+  useEffect(() => {
+    if (!oauthOpen) return
+    let alive = true
+    const tick = async () => {
+      const raw = await call('GetOAuthPending')
+      if (!alive || typeof raw !== 'string' || !raw.includes('\x01')) return
+      const parts = raw.split('\x01')
+      const [state, authURL, redirect, progress] = parts
+      setOauthInfo({ state, authURL, redirect, progress })
+      if (state === 'done') loadResults()
+    }
+    tick()
+    const timer = setInterval(tick, 1500)
+    return () => { alive = false; clearInterval(timer) }
+  }, [oauthOpen, loadResults])
 
   const test = async (i) => {
     const msg = await call('TestMCP', i)
@@ -124,6 +159,41 @@ function MCPPage({ config, onRefresh }) {
 
   const del = async (i) => { await call('DeleteMCPServer', i); onRefresh() }
 
+  const startOAuth = async (i) => {
+    setOauthInfo({ state: 'pending', authURL: '', redirect: '', progress: '正在启动授权流程…' })
+    setOauthOpen(true)
+    const msg = await call('StartOAuthAsync', i, 300)
+    if (msg && msg !== '授权流程已启动') message.warning(msg)
+  }
+
+  const closeOAuth = async () => {
+    setOauthOpen(false)
+    await call('ClearOAuthPending')
+  }
+
+  const copyLink = async () => {
+    try {
+      await navigator.clipboard.writeText(oauthInfo.authURL)
+      message.success('授权链接已复制')
+    } catch {
+      message.info('请手动选中复制')
+    }
+  }
+
+  const refreshToken = async (i) => {
+    const msg = await call('RefreshOAuth', i)
+    message.info(msg)
+    loadResults()
+  }
+
+  const probeOAuth = async () => {
+    try {
+      const v = await form.validateFields(['url'])
+      const info = await call('OAuthProbe', v.url)
+      Modal.info({ title: 'OAuth 能力探测', content: <pre style={{ whiteSpace: 'pre-wrap', fontSize: 12, maxHeight: 420, overflow: 'auto' }}>{info}</pre>, width: 780 })
+    } catch { /* 校验未通过则忽略 */ }
+  }
+
   const save = async () => {
     const v = await form.validateFields()
     const name = v.url ? v.url.replace(/^https?:\/\//, '').replace(/\/.*$/, '') : 'server'
@@ -133,7 +203,8 @@ function MCPPage({ config, onRefresh }) {
       protocol_version: v.ver || 'auto',
     }
     const err = await call('AddMCPServer', obj)
-    if (err) { message.error(err) } else { message.success('已添加'); setModalOpen(false); onRefresh() }
+    if (err) { message.error(err); return }
+    message.success('已添加'); setModalOpen(false); onRefresh()
   }
 
   const runTool = async () => {
@@ -143,17 +214,29 @@ function MCPPage({ config, onRefresh }) {
   }
 
   const columns = [
-    { title: '状态', dataIndex: 'status', width: 80, render: (_, r) => {
+    { title: '状态', dataIndex: 'status', width: 74, render: (_, r) => {
       const txt = results[r.id] || ''
       return txt.includes('✅') ? <Tag color="success">成功</Tag> : txt.includes('❌') ? <Tag color="error">失败</Tag> : <Tag>未测</Tag>
     }},
-    { title: '名称', dataIndex: 'name', width: 140, ellipsis: true },
+    { title: '名称', dataIndex: 'name', width: 120, ellipsis: true },
     { title: 'URL', dataIndex: 'url', ellipsis: true },
-    { title: '版本', dataIndex: 'protocol_version', width: 90, render: v => v || 'auto' },
-    { title: '鉴权', dataIndex: 'auth', width: 80, render: a => authLabel(a) },
-    { title: '操作', width: 190, render: (_, r, i) => (
-      <Space size="small">
+    { title: '鉴权', dataIndex: 'auth', width: 128, render: (a, r) => {
+      if (a?.type === 'oauth') {
+        const st = oauthStates[r.id] || '未授权'
+        const color = st.includes('已授权') ? 'success' : st.includes('过期') ? 'warning' : 'default'
+        return <Tag color={color}>{st}</Tag>
+      }
+      return authLabel(a)
+    }},
+    { title: '操作', width: 290, render: (_, r, i) => (
+      <Space size="small" wrap>
         <Button type="primary" size="small" icon={<PlayCircleOutlined />} onClick={() => test(i)}>测试</Button>
+        {r.auth?.type === 'oauth' && (
+          <Button size="small" onClick={() => startOAuth(i)}>授权</Button>
+        )}
+        {r.auth?.type === 'oauth' && oauthStates[r.id]?.includes('过期') && (
+          <Button size="small" onClick={() => refreshToken(i)}>刷新</Button>
+        )}
         <Button size="small" icon={<ToolOutlined />} onClick={() => setToolTarget(i)}>调用</Button>
         <Button size="small" danger icon={<DeleteOutlined />} onClick={() => del(i)} />
       </Space>
@@ -197,15 +280,63 @@ function MCPPage({ config, onRefresh }) {
         {!serverList.some(s => results[s.id]) && <Empty description="暂无结果，点击测试运行" />}
       </Card>
 
-      <Modal title="新增 MCP Server" open={modalOpen} onOk={save} onCancel={() => setModalOpen(false)} width={500} okText="添加" cancelText="取消">
+      <Modal title="新增 MCP Server" open={modalOpen} onOk={save} onCancel={() => setModalOpen(false)} width={540} okText="添加" cancelText="取消">
           <Form form={form} layout="vertical">
             <Form.Item name="url" label="URL" rules={[{ required: true, message: '请填写 URL' }]}>
-              <Input placeholder="http://host/mcp" />
+              <Input placeholder="https://host/mcp" />
             </Form.Item>
-            <Form.Item name="auth" label="鉴权" initialValue="none"><Select options={[{value:'none',label:'无鉴权'},{value:'bearer',label:'Bearer'}]} /></Form.Item>
-            <Form.Item name="token" label="Token（支持 env:）"><Input placeholder="env:TOKEN" /></Form.Item>
+            <Form.Item name="auth" label="鉴权方式" initialValue="none">
+              <Select options={[
+                { value: 'none', label: '无鉴权' },
+                { value: 'bearer', label: 'Bearer Token' },
+                { value: 'oauth', label: 'OAuth（添加后点「授权」登录）' },
+              ]} />
+            </Form.Item>
+            <Form.Item name="token" label="Token（仅 Bearer 需要，支持 env:）"><Input placeholder="env:TOKEN" /></Form.Item>
             <Form.Item name="ver" label="协议版本"><Input placeholder="auto" /></Form.Item>
+            <div style={{ marginTop: -4 }}>
+              <Button size="small" onClick={probeOAuth}>探测 OAuth 支持</Button>
+              <Text type="secondary" style={{ marginLeft: 8, fontSize: 12 }}>先填 URL，可检查是否支持 OAuth / DCR</Text>
+            </div>
           </Form>
+      </Modal>
+
+      <Modal
+        title="OAuth 授权"
+        open={oauthOpen}
+        onCancel={closeOAuth}
+        footer={<Button onClick={closeOAuth}>关闭</Button>}
+        width={700}
+      >
+        <div style={{ padding: '4px 0' }}>
+          <Alert
+            type={oauthInfo.state === 'done' ? (oauthInfo.progress?.startsWith('✅') ? 'success' : 'error') : 'info'}
+            showIcon
+            message={oauthInfo.progress || '准备中…'}
+            style={{ marginBottom: 12 }}
+          />
+          {oauthInfo.authURL ? (
+            <>
+              <Text type="secondary" style={{ fontSize: 12 }}>请打开下面链接完成登录授权（浏览器应已自动弹出）：</Text>
+              <TextArea
+                value={oauthInfo.authURL}
+                readOnly
+                autoSize={{ minRows: 3, maxRows: 6 }}
+                style={{ marginTop: 6, marginBottom: 8, fontSize: 12, fontFamily: 'ui-monospace, Consolas, monospace' }}
+              />
+              <Space>
+                <Button size="small" onClick={copyLink}>复制链接</Button>
+                <Button size="small" onClick={() => copyText(oauthInfo.redirect)}>复制回调地址</Button>
+              </Space>
+              <Paragraph type="secondary" style={{ fontSize: 12, marginTop: 10, marginBottom: 0 }}>
+                授权成功后浏览器会跳到 <code>{oauthInfo.redirect}</code>，工具会自动接收并保存凭据。
+                链接过期时关闭窗口重新点「授权」即可生成新链接。
+              </Paragraph>
+            </>
+          ) : (
+            <Text type="secondary" style={{ fontSize: 12 }}>正在发现授权服务器并注册客户端，请稍候…</Text>
+          )}
+        </div>
       </Modal>
     </div>
   )

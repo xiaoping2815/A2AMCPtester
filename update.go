@@ -16,7 +16,7 @@ import (
 const (
 	githubRepo     = "xiaoping2815/A2AMCPtester"
 	githubAPI      = "https://api.github.com/repos/" + githubRepo + "/releases/latest"
-	currentVersion = "0.8.8"
+	currentVersion = "0.9.0"
 )
 
 // ─── 更新检查 ─────────────────────────────────────────────────────────────

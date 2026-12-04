@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/wailsapp/wails/v2"
 	"github.com/wailsapp/wails/v2/pkg/options"
@@ -29,6 +30,12 @@ type App struct {
 	notice    string
 	formError string
 	prodArmed string
+
+	// OAuth 授权进行中的状态，供前端轮询展示
+	oauthPending   bool
+	oauthAuthURL   string
+	oauthRedirect  string
+	oauthProgress  string
 }
 
 func NewApp() *App {
@@ -178,6 +185,274 @@ func (a *App) GetServerStatus() string {
 		return fmt.Sprintf("运行中：http://%s:%d/mcp", bind, port)
 	}
 	return "未启动"
+}
+
+// ─── OAuth ────────────────────────────────────────────────────────────────
+
+// OAuthProbe 只做发现，不触发浏览器：返回该 MCP 的授权要求概览
+func (a *App) OAuthProbe(urlStr string) string {
+	var b strings.Builder
+	b.WriteString("【1】探测鉴权要求\n")
+	needsAuth, metaHint, challenge, err := ProbeAuthRequirement(urlStr)
+	if err != nil {
+		b.WriteString("  探测失败: " + err.Error() + "\n")
+	}
+	if challenge != "" {
+		b.WriteString("  WWW-Authenticate: " + truncate(challenge, 200) + "\n")
+	}
+	if !needsAuth {
+		b.WriteString("  未返回 401，可能无需鉴权\n")
+	} else {
+		b.WriteString("  需要鉴权: 是\n")
+	}
+
+	b.WriteString("\n【2】受保护资源元数据 (RFC 9728)\n")
+	prm, prmURL, err := DiscoverProtectedResource(urlStr, metaHint)
+	if err != nil {
+		b.WriteString("  失败: " + err.Error() + "\n")
+		return b.String()
+	}
+	b.WriteString("  " + prmURL + "\n")
+	b.WriteString("  resource: " + prm.Resource + "\n")
+	b.WriteString("  authorization_servers: " + strings.Join(prm.AuthorizationServers, ", ") + "\n")
+	b.WriteString("  scopes_supported: " + strings.Join(prm.ScopesSupported, ", ") + "\n")
+
+	b.WriteString("\n【3】授权服务器元数据 (RFC 8414)\n")
+	asm, asmURL, err := DiscoverAuthServer(prm.AuthorizationServers[0])
+	if err != nil {
+		b.WriteString("  失败: " + err.Error() + "\n")
+		return b.String()
+	}
+	b.WriteString("  " + asmURL + "\n")
+	b.WriteString("  issuer: " + asm.Issuer + "\n")
+	b.WriteString("  authorization_endpoint: " + asm.AuthorizationEndpoint + "\n")
+	b.WriteString("  token_endpoint: " + asm.TokenEndpoint + "\n")
+	if asm.RegistrationEndpoint != "" {
+		b.WriteString("  registration_endpoint: " + asm.RegistrationEndpoint + "（支持 DCR 自动注册）\n")
+	} else {
+		b.WriteString("  registration_endpoint: 未提供（需手工填 client_id）\n")
+	}
+	b.WriteString("  PKCE: " + strings.Join(asm.CodeChallengeMethodsSupported, ", ") + "\n")
+	b.WriteString("\n结论: 可使用「OAuth 授权」一键完成登录")
+	return b.String()
+}
+
+// StartOAuthAsync 发起 OAuth 授权（异步）。
+// 立即返回，前端通过 GetOAuthPending 轮询授权链接，通过 GetOAuthStatus 查看结果。
+func (a *App) StartOAuthAsync(idx int, timeoutSec int) string {
+	a.mu.Lock()
+	if idx < 0 || idx >= len(a.config.MCPServers) {
+		a.mu.Unlock()
+		return "目标不存在"
+	}
+	if a.oauthPending {
+		a.mu.Unlock()
+		return "已有授权流程在进行中，请稍候"
+	}
+	target := a.config.MCPServers[idx]
+	a.oauthPending = true
+	a.oauthAuthURL = ""
+	a.oauthRedirect = ""
+	a.oauthProgress = "① 正在探测鉴权要求…"
+	a.mu.Unlock()
+
+	if timeoutSec <= 0 {
+		timeoutSec = 300
+	}
+
+	go func() {
+		setProgress := func(s string) {
+			a.mu.Lock()
+			a.oauthProgress = s
+			a.mu.Unlock()
+		}
+
+		flow, err := RunOAuthFlow(target.URL, time.Duration(timeoutSec)*time.Second, true,
+			func(authURL, redirectURI string) {
+				a.mu.Lock()
+				a.oauthAuthURL = authURL
+				a.oauthRedirect = redirectURI
+				a.oauthProgress = "⑤ 等待你在浏览器完成登录授权…"
+				a.mu.Unlock()
+				// 自动打开浏览器
+				if e := OpenBrowser(authURL); e != nil {
+					setProgress("⑤ 请手动打开下方链接完成登录授权…")
+				}
+			})
+		_ = setProgress
+
+		if err != nil || flow == nil || flow.State == nil {
+			a.mu.Lock()
+			a.oauthPending = false
+			msg := "授权失败"
+			if err != nil {
+				msg = err.Error()
+			}
+			if flow != nil && len(flow.Log) > 0 {
+				msg += "\n\n" + strings.Join(flow.Log, "\n")
+			}
+			a.oauthProgress = "❌ " + msg
+			a.mu.Unlock()
+			return
+		}
+
+		// 写回配置
+		a.mu.Lock()
+		a.config.MCPServers[idx].Auth.Type = "oauth"
+		a.config.MCPServers[idx].Auth.OAuth = flow.State
+		a.config.MCPServers[idx].Auth.AccessToken = flow.State.AccessToken
+		a.config.MCPServers[idx].Auth.RefreshToken = flow.State.RefreshToken
+		saveErr := a.config.Save()
+		a.oauthPending = false
+		if saveErr != nil {
+			a.oauthProgress = "✅ 授权成功（但配置保存失败: " + saveErr.Error() + "）"
+		} else {
+			a.oauthProgress = "✅ 授权成功，凭据已保存"
+		}
+		a.mu.Unlock()
+	}()
+
+	return "授权流程已启动"
+}
+
+// GetOAuthPending 返回进行中的授权状态，前端轮询用。
+// 格式：状态码|授权URL|回调地址|进度文本
+func (a *App) GetOAuthPending() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	state := "idle"
+	if a.oauthPending {
+		state = "pending"
+	} else if a.oauthProgress != "" && !strings.HasPrefix(a.oauthProgress, "①") {
+		state = "done"
+	}
+	return strings.Join([]string{state, a.oauthAuthURL, a.oauthRedirect, a.oauthProgress}, "\x01")
+}
+
+// ClearOAuthPending 前端确认已看到结果后清空状态
+func (a *App) ClearOAuthPending() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.oauthAuthURL = ""
+	a.oauthRedirect = ""
+	a.oauthProgress = ""
+	a.oauthPending = false
+}
+
+// StartOAuth 同步版（保留给 CLI 与兼容调用）：阻塞直到授权完成
+func (a *App) StartOAuth(idx int, timeoutSec int) string {
+	a.mu.Lock()
+	if idx < 0 || idx >= len(a.config.MCPServers) {
+		a.mu.Unlock()
+		return "目标不存在"
+	}
+	target := a.config.MCPServers[idx]
+	a.mu.Unlock()
+
+	if timeoutSec <= 0 {
+		timeoutSec = 180
+	}
+
+	var authURL string
+	flow, err := RunOAuthFlow(target.URL, time.Duration(timeoutSec)*time.Second, true,
+		func(u, redirect string) {
+			authURL = u
+		})
+	if err != nil {
+		detail := ""
+		if flow != nil {
+			detail = "\n\n" + strings.Join(flow.Log, "\n")
+		}
+		return "OAuth 授权失败: " + err.Error() + detail
+	}
+
+	// 回写配置
+	a.mu.Lock()
+	a.config.MCPServers[idx].Auth.Type = "oauth"
+	a.config.MCPServers[idx].Auth.OAuth = flow.State
+	a.config.MCPServers[idx].Auth.AccessToken = flow.State.AccessToken
+	a.config.MCPServers[idx].Auth.RefreshToken = flow.State.RefreshToken
+	a.mu.Unlock()
+
+	if err := a.config.Save(); err != nil {
+		return "授权成功但保存失败: " + err.Error()
+	}
+
+	var b strings.Builder
+	b.WriteString("✅ OAuth 授权成功\n\n")
+	b.WriteString("授权地址（供核对）:\n" + authURL + "\n\n")
+	b.WriteString("流程记录:\n")
+	for _, l := range flow.Log {
+		b.WriteString(l + "\n")
+	}
+	if flow.State.ExpiresAt > 0 {
+		left := flow.State.ExpiresAt - time.Now().Unix()
+		b.WriteString(fmt.Sprintf("\nToken 有效期剩余约 %d 秒，到期前会自动刷新", left))
+	}
+	return b.String()
+}
+
+// GetOAuthStatus 返回某目标的 OAuth 状态
+func (a *App) GetOAuthStatus(idx int) string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if idx < 0 || idx >= len(a.config.MCPServers) {
+		return ""
+	}
+	au := a.config.MCPServers[idx].Auth
+	if au.Type != "oauth" || au.OAuth == nil {
+		return "未授权"
+	}
+	st := au.OAuth
+	if st.AccessToken == "" {
+		return "未授权"
+	}
+	if st.ExpiresAt > 0 {
+		left := st.ExpiresAt - time.Now().Unix()
+		if left <= 0 {
+			if st.RefreshToken != "" {
+				return "已过期（可自动刷新）"
+			}
+			return "已过期"
+		}
+		return fmt.Sprintf("已授权，剩余 %d 分钟", left/60)
+	}
+	return "已授权"
+}
+
+// RefreshOAuth 手动刷新 token
+func (a *App) RefreshOAuth(idx int) string {
+	a.mu.Lock()
+	if idx < 0 || idx >= len(a.config.MCPServers) {
+		a.mu.Unlock()
+		return "目标不存在"
+	}
+	au := &a.config.MCPServers[idx].Auth
+	if au.OAuth == nil || au.OAuth.RefreshToken == "" {
+		a.mu.Unlock()
+		return "该目标没有 refresh_token，需重新授权"
+	}
+	st := au.OAuth
+	a.mu.Unlock()
+
+	tr, err := RefreshAccessToken(st.TokenEndpoint, st.ClientID, st.ClientSecret, st.RefreshToken, st.ResourceServer)
+	if err != nil {
+		return "刷新失败: " + err.Error()
+	}
+
+	a.mu.Lock()
+	st.AccessToken = tr.AccessToken
+	if tr.RefreshToken != "" {
+		st.RefreshToken = tr.RefreshToken
+	}
+	if tr.ExpiresIn > 0 {
+		st.ExpiresAt = time.Now().Unix() + tr.ExpiresIn
+	}
+	a.mu.Unlock()
+	if err := a.config.Save(); err != nil {
+		return "刷新成功但保存失败: " + err.Error()
+	}
+	return "✅ token 已刷新"
 }
 
 // ─── 报告 ─────────────────────────────────────────────────────────────────

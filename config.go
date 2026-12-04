@@ -23,6 +23,8 @@ func NewID(prefix string) string {
 
 // ─── AuthConfig ─────────────────────────────────────────────────────────
 
+// AuthConfig 鉴权信息。type 取值：none / bearer / oauth
+// oauth 时由 OAuthState 承载完整授权上下文（发现结果、client、token）。
 type AuthConfig struct {
 	Type          string `json:"type"`
 	Token         string `json:"token,omitempty"`
@@ -34,6 +36,7 @@ type AuthConfig struct {
 	RedirectPort  uint16 `json:"redirect_port,omitempty"`
 	AccessToken   string `json:"access_token,omitempty"`
 	RefreshToken  string `json:"refresh_token,omitempty"`
+	OAuth         *OAuthState `json:"oauth,omitempty"`
 }
 
 func (a *AuthConfig) Kind() string { return a.Type }
@@ -45,10 +48,16 @@ func (a *AuthConfig) Label() string {
 		}
 		return "Bearer"
 	case "oauth":
+		if a.OAuth != nil && a.OAuth.AccessToken != "" {
+			if a.OAuth.ExpiresAt > 0 && time.Now().Unix() >= a.OAuth.ExpiresAt {
+				return "OAuth(已过期)"
+			}
+			return "OAuth ✓"
+		}
 		if a.AccessToken != "" {
 			return "OAuth ✓"
 		}
-		return "OAuth"
+		return "OAuth(未授权)"
 	default:
 		return "无鉴权"
 	}
@@ -60,7 +69,15 @@ func (a *AuthConfig) BearerHeader() string {
 	case "bearer":
 		t = ResolveSecret(a.Token)
 	case "oauth":
-		t = ResolveSecret(a.AccessToken)
+		if a.OAuth != nil {
+			// 过期前自动刷新；刷新失败则退回已有 token（由服务端最终判定）
+			if _, err := a.OAuth.EnsureFreshToken(); err == nil || a.OAuth.AccessToken != "" {
+				t = a.OAuth.AccessToken
+			}
+		}
+		if t == "" {
+			t = ResolveSecret(a.AccessToken)
+		}
 	}
 	if t == "" {
 		return ""

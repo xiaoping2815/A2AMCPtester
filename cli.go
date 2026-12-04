@@ -3,6 +3,8 @@ package main
 import (
 	"fmt"
 	"os"
+	"strings"
+	"time"
 )
 
 func runCLI(args []string) {
@@ -49,18 +51,105 @@ func runCLI(args []string) {
 		StartServer(ServerOptions{Port: 7801, Bind: "127.0.0.1", MaxConcurrent: 8})
 		fmt.Println("内置 MCP Server 已启动：http://127.0.0.1:7801/mcp")
 		select {}
+	case "oauth":
+		// --cli oauth <mcp-url> [--save <config.json>]
+		if len(args) < 2 {
+			fmt.Println("用法: --cli oauth <mcp-url> [--save <config.json>]")
+			os.Exit(2)
+		}
+		runCLIOAuth(args[1:])
 	default:
 		printUsage()
 		os.Exit(2)
 	}
 }
 
+// runCLIOAuth 命令行版 OAuth：发现 → DCR → 打开浏览器 → 换 token
+func runCLIOAuth(args []string) {
+	targetURL := args[0]
+	savePath := ""
+	for i := 1; i < len(args)-1; i++ {
+		if args[i] == "--save" {
+			savePath = args[i+1]
+		}
+	}
+
+	fmt.Printf("目标: %s\n\n", targetURL)
+	flow, err := RunOAuthFlow(targetURL, 3*time.Minute, true, func(authURL, redirectURI string) {
+		fmt.Println("──────────────────────────────────────────────")
+		fmt.Println("请在浏览器完成登录授权（已尝试自动打开）：")
+		fmt.Println()
+		fmt.Println(authURL)
+		fmt.Println()
+		fmt.Printf("回调地址: %s\n", redirectURI)
+		fmt.Println("──────────────────────────────────────────────")
+		fmt.Println("等待授权回调…")
+	})
+	if flow != nil {
+		for _, l := range flow.Log {
+			fmt.Println(l)
+		}
+	}
+	if err != nil {
+		fmt.Println("\n❌ 授权失败:", err)
+		os.Exit(1)
+	}
+
+	st := flow.State
+	fmt.Println("\n✅ 授权成功")
+	fmt.Printf("  access_token: %s…\n", maskToken(st.AccessToken))
+
+	// 立即用 token 验证一次 MCP
+	fmt.Println("\n验证 MCP 连接…")
+	r := TestMCP(targetURL, "Bearer "+st.AccessToken, "auto", DefaultVersions())
+	fmt.Print(r.FormatReport())
+
+	if savePath != "" {
+		cfg, _ := LoadConfig()
+		cfg.MCPServers = append(cfg.MCPServers, McpServerConfig{
+			ID: NewID("mcp"), Name: hostOf(targetURL), URL: targetURL,
+			Auth: AuthConfig{Type: "oauth", OAuth: st, AccessToken: st.AccessToken, RefreshToken: st.RefreshToken},
+			ProtocolVersion: "auto",
+		})
+		PathPtr := ConfigPath()
+		if savePath != "-" {
+			PathPtr = savePath
+		}
+		_ = PathPtr
+		if err := cfg.Save(); err != nil {
+			fmt.Println("保存配置失败:", err)
+		} else {
+			fmt.Printf("已写入配置: %s\n", ConfigPath())
+		}
+	}
+}
+
+func maskToken(t string) string {
+	if len(t) <= 12 {
+		return "****"
+	}
+	return t[:8] + "…" + t[len(t)-4:]
+}
+
+func hostOf(rawURL string) string {
+	s := rawURL
+	s = strings.TrimPrefix(s, "http://")
+	s = strings.TrimPrefix(s, "https://")
+	if i := strings.IndexAny(s, "/"); i > 0 {
+		s = s[:i]
+	}
+	return s
+}
+
 func printUsage() {
-	fmt.Println(`A2A/MCP 协议测试工具 v0.7.0
+	fmt.Printf(`A2A/MCP 协议测试工具 v%s
 CLI:
-  --cli mcp     <url>
-  --cli a2a     <url>
-  --cli all              批量测试并导出报告
-  --cli report           批量测试并导出报告
-  --cli serve            常驻 MCP Server`)
+  --cli mcp     <url>            测试单个 MCP Server
+  --cli a2a     <url>            测试单个 A2A Agent
+  --cli oauth   <mcp-url>        执行 OAuth 授权（发现→DCR→PKCE→换 token）
+               [--save <path>]   授权成功后写入配置
+  --cli all                      批量测试并导出报告
+  --cli report                   批量测试并导出报告
+  --cli serve                    常驻 MCP Server
+`, currentVersion)
 }

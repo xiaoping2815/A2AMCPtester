@@ -11,11 +11,38 @@
 | 能力 | 说明 |
 |---|---|
 | MCP 测试 | `initialize` 握手、版本协商与回退、capabilities 判断、tools/resources/prompts 分页拉全、`tools/call` 试调用 |
+| **MCP OAuth** | **完整授权链路：401 探测 → RFC 9728 资源元数据 → RFC 8414 授权服务器元数据 → RFC 7591 动态注册(DCR) → RFC 7636 PKCE(S256) → 授权码换 token → 自动刷新** |
 | A2A 测试 | Agent Card 发现、`message/send`、`message/stream`（含状态序列） |
-| 凭据 | Bearer（支持 `env:变量名` 引用） |
+| 凭据 | Bearer（支持 `env:变量名` 引用）、OAuth 授权（凭据持久化到配置） |
 | 环境 | `profile`（dev/pre/prod）常驻显示，生产环境执行需二次确认 |
 | 报告 | 单文件 HTML（亮色 CSS，KPI + 汇总 + 明细） |
 | 内置服务 | 可选 Bearer 鉴权、可配监听地址、并发上限、端口自动回退 |
+
+## OAuth 保护的 MCP 服务
+
+很多线上 MCP 服务（如 `https://mcp.58pic.com/mcp`）只接受 OAuth，直接请求会返回：
+
+```
+HTTP 401
+WWW-Authenticate: Bearer realm="...", resource_metadata="https://.../.well-known/oauth-protected-resource"
+```
+
+本工具内置完整客户端实现，无需手工拼参数：
+
+1. 添加 Server 时把「鉴权方式」选为 **OAuth**
+2. 列表里点 **授权** → 自动完成发现与客户端注册，并弹出授权链接
+3. 在浏览器/手机完成登录，回调自动落到本机 `127.0.0.1`，凭据写入配置
+4. token 到期前自动用 `refresh_token` 续期；也可点「刷新」手动续
+
+点「探测 OAuth 支持」可先看该服务的能力（是否支持 DCR、PKCE、有哪些 scope），不触发授权。
+
+> 授权必须在真实浏览器里由你本人登录，工具不代填账号密码、不保存登录态，只保存换取到的 token。
+
+命令行同样可用：
+
+```bash
+a2amcp-tester --cli oauth https://mcp.58pic.com/mcp
+```
 
 ## 快速开始
 
@@ -93,6 +120,7 @@ GUI 顶部「检查更新」会查 GitHub 最新 Release：
 |---|---|
 | `--cli mcp <url>` | 测试单个 MCP Server |
 | `--cli a2a <url>` | 测试单个 A2A Agent |
+| `--cli oauth <url>` | 执行 OAuth 授权（发现→DCR→PKCE→换 token），可加 `--save` 写入配置 |
 | `--cli all` | 批量测试并导出 HTML 报告 |
 | `--cli report` | 批量测试并导出 HTML 报告 |
 | `--cli serve` | 以 MCP Server 形式常驻 |
@@ -118,10 +146,12 @@ GUI 顶部「检查更新」会查 GitHub 最新 Release：
 | `main.go` | App struct + Wails 绑定 + 入口 |
 | `config.go` | AppConfig / AuthConfig / env 凭据 / 校验 |
 | `mcp.go` | MCP 版本协商 / capabilities / 分页 / tools/call / 报告 |
+| `oauth.go` | **OAuth 2.1 客户端：元数据发现 / DCR / PKCE / token 交换与刷新** |
 | `a2a.go` | A2A 卡片 / message/send / stream 状态序列 / 报告 |
 | `server.go` | 内置 MCP Server（net/http / 鉴权 / 限流 / 端口回退） |
 | `report.go` | HTML 报告渲染 / history |
 | `cli.go` | CLI 模式 |
+| `zz_regression_test.go` / `oauth_test.go` | 回归测试（配置、服务、OAuth 全链路） |
 | `frontend/dist/index.html` | 四页 UI（React + Ant Design） |
 
 ## 文档
