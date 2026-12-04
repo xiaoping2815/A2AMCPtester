@@ -31,22 +31,26 @@ a2amcp-tester --cli connector ./my-connector.zip
 
 输出评分（0-100）、阻断性问题、警告与修复建议；有阻断问题时 CLI 退出码为 1，可直接接入提交流水线。
 
+> **校验口径：只做格式校验，字段内容允许为空。** 即检查「字段是否存在、类型是否正确、取值是否合法、跨文件引用是否一致」，不检查文案长度、是否填写了内容。例如 `"name": ""` 通过，`"name": 123` 报错；`url` 字段必须声明，但可以留空。
+
 **检查项**
 
 | 类别 | 覆盖内容 |
 |---|---|
 | 包结构 | `connector-meta.json` 存在且为合法 JSON；`mcp.json`/`cli.json` 二选一；自动剥离 zip 顶层目录 |
-| 元信息 | 必填字段、`source` 命名（kebab-case/全局唯一）、`name` 2~20 字符、描述 20~100 字符、示例 2~5 个、`version` 语义化 |
-| MCP 配置 | 仅允许一个 Server、key 命名、传输类型（sse/streamableHttp/stdio）、必填 `url`/`command`、**强制 HTTPS**、`npm` 启动建议声明 `runtime` |
-| CLI 配置 | `init`/`status`/`unAuth` 三平台命令完整、`type` 必须为 `cli`、`auth` 支持多步数组、`statusMatch` 与 `statusMatchJson` 互斥、`authQrModal` 与 `authDeviceFlow` 互斥、正则合法性 |
-| 凭证表单 | `token-schema.json` 必填项、字段 `type` 合法、敏感字段必须用 `password`、**`${VAR}` 占位符与 `fields[].key` 双向一致性** |
-| 服务端授权 | `mcp_oauth` 的 `server_url` 与 scopes；`oauth2_code` 的 client 信息与 `provider_config`；禁止填写系统维护字段（`scope`/`owner_id` 等） |
-| Skill 文档 | CLI 方案必须提供；frontmatter 的 `name`/`description`；目录 kebab-case；正文充实度 |
+| 元信息 | 字段存在性与类型、`source` 命名（kebab-case）、`version` 语义化格式、`type`/`auth_mode` 枚举值、示例为字符串数组 |
+| MCP 配置 | 仅允许一个 Server、key 命名、传输类型枚举、按类型要求声明 `url`/`command` 字段、**强制 HTTPS**、`args`/`headers`/`env`/`timeout` 类型 |
+| CLI 配置 | `init`/`status`/`unAuth` 三平台字段结构、`type` 必须为 `cli`、`auth` 支持多步数组、`statusMatch` 与 `statusMatchJson` 互斥、`authQrModal` 与 `authDeviceFlow` 互斥、正则合法性 |
+| 凭证表单 | `token-schema.json` 顶层字段与 `fields[]` 结构、`type` 枚举、敏感字段必须 `password`、**`${VAR}` 占位符与 `fields[].key` 双向一致性** |
+| 服务端授权 | `mcp_oauth` 的 `server_url` 字段与 scopes；`oauth2_code` 的 `oauth2` / `provider_config` 字段结构；枚举取值；禁止填写系统维护字段（`scope`/`owner_id` 等） |
+| Skill 文档 | CLI 方案必须提供；frontmatter 含 `name`/`description` 键；目录 kebab-case |
 | 图标 | `icon.svg`/`icon.png` 存在与有效性 |
 | 安全 | 私钥、AWS/GitHub/OpenAI/Slack Token、JWT、高熵密钥的字面量（自动放行 `${VAR}` 与示例占位符） |
 | 版本兼容 | 按所用特性推算 `minWorkbuddyVersion` 下限，检查声明是否满足；`max ≥ min` |
 
 > 规则编号（如 `META-02`、`MCP-08`、`TOK-07`、`SA-05`、`SEC-01`、`VER-03`）对应规范条目，便于对照修改。
+>
+> 文案类建议（描述长度、示例数量、Skill 正文充实度、未声明最低版本）以 **提示（info）** 呈现，不影响评分与提交结论。
 
 ## OAuth 保护的 MCP 服务
 

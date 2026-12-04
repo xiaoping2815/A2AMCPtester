@@ -125,7 +125,7 @@ func TestConnectorValidMCP(t *testing.T) {
 	}
 }
 
-// 缺少必填元信息字段
+// 缺少必填元信息字段（字段缺失才报错）
 func TestConnectorMissingMetaFields(t *testing.T) {
 	pkg := validMCPPackage()
 	pkg["connector-meta.json"] = `{"name":"X","source":"x","type":"cli"}`
@@ -139,12 +139,74 @@ func TestConnectorMissingMetaFields(t *testing.T) {
 		rules[is.Rule] = true
 	}
 	// META-01: 缺 name_en/description/description_zh/description_en
-	// META-05: 缺 examples
 	// META-09: type 声明 cli 但实际是 mcp.json
-	for _, want := range []string{"META-01", "META-05", "META-09"} {
+	for _, want := range []string{"META-01", "META-09"} {
 		if !rules[want] {
 			t.Errorf("未检出规则 %s", want)
 		}
+	}
+	// examples 非必填，不应报错
+	if rules["META-05"] {
+		t.Error("examples 非必填，不应报 META-05")
+	}
+}
+
+// 核心口径：所有字段内容均为空，只要结构正确就应通过
+func TestConnectorAllFieldsEmpty(t *testing.T) {
+	pkg := map[string]string{
+		"connector-meta.json": `{
+  "name": "",
+  "name_zh": "",
+  "name_en": "",
+  "description": "",
+  "description_zh": "",
+  "description_en": "",
+  "source": "",
+  "type": "mcp",
+  "version": "",
+  "examples_zh": [],
+  "examples_en": []
+}`,
+		"mcp.json": `{
+  "mcpServers": {
+    "svc": { "type": "streamableHttp", "url": "" }
+  }
+}`,
+		"icon.svg": validIconSVG,
+		"skills/s-skill/SKILL.md": `---
+name: s-skill
+description:
+---
+
+# Skill
+`,
+	}
+	rep := ValidateConnectorZip(buildZip(t, pkg))
+	if !rep.OK {
+		for _, is := range rep.Issues {
+			if is.Level == LevelError {
+				t.Errorf("空内容不应报错: [%s] %s %s: %s", is.Level, is.Rule, is.Field, is.Msg)
+			}
+		}
+		t.Fatalf("全空内容的结构合法包应通过，错误数=%d", rep.Errors)
+	}
+}
+
+// 字段存在但类型错误 → 应报错
+func TestConnectorWrongFieldTypes(t *testing.T) {
+	pkg := validMCPPackage()
+	pkg["connector-meta.json"] = `{
+  "name": 123,
+  "name_en": [],
+  "description": {},
+  "description_zh": "",
+  "description_en": "",
+  "source": "taskflow",
+  "type": "mcp"
+}`
+	rep := ValidateConnectorZip(buildZip(t, pkg))
+	if !hasRule(rep, "META-01") {
+		t.Error("字段类型错误应检出 META-01")
 	}
 }
 
@@ -203,9 +265,6 @@ func TestConnectorMissingServerAuth(t *testing.T) {
 	rep := ValidateConnectorZip(buildZip(t, pkg))
 	if !hasRule(rep, "SA-01") {
 		t.Error("未检出缺少 server_auth")
-	}
-	if !hasRule(rep, "VER-02") {
-		t.Error("未检出 minWorkbuddyVersion 缺失")
 	}
 }
 

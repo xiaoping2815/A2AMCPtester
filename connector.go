@@ -324,8 +324,9 @@ func validateConnectorMeta(meta map[string]interface{}, rep *ConnectorReport) ma
 	rep.Source = stringVal(meta, "source")
 	rep.Version = stringVal(meta, "version")
 
-	// 必填字段
-	required := map[string]string{
+	// 只校验「字段是否存在且类型为字符串」，内容允许为空
+	// （按产品口径：做格式校验，字段内容允许为空）
+	stringFields := map[string]string{
 		"name":           "Connector 显示名称",
 		"name_en":        "英文显示名称",
 		"description":    "默认描述",
@@ -333,14 +334,21 @@ func validateConnectorMeta(meta map[string]interface{}, rep *ConnectorReport) ma
 		"description_en": "英文描述",
 		"source":         "Connector 唯一标识",
 	}
-	for field, desc := range required {
-		if strings.TrimSpace(stringVal(meta, field)) == "" {
-			rep.add(LevelError, "META-01", field, "缺少必填字段 "+field+"（"+desc+"）",
-				"在 connector-meta.json 中补充 "+field)
+	for field, desc := range stringFields {
+		v, exists := meta[field]
+		if !exists {
+			rep.add(LevelError, "META-01", field, "缺少字段 "+field+"（"+desc+"）",
+				"在 connector-meta.json 中补充 "+field+"，内容可为空")
+			continue
+		}
+		if _, ok := v.(string); !ok {
+			rep.add(LevelError, "META-01", field,
+				"字段 "+field+" 类型应为 string",
+				"改为字符串类型")
 		}
 	}
 
-	// source 命名规范
+	// source 命名规范（仅在非空时校验格式）
 	if src := stringVal(meta, "source"); src != "" {
 		if !sourceRe.MatchString(src) {
 			rep.add(LevelError, "META-02", "source",
@@ -352,7 +360,7 @@ func validateConnectorMeta(meta map[string]interface{}, rep *ConnectorReport) ma
 		}
 	}
 
-	// name 长度
+	// name 长度（仅在非空时校验）
 	if n := stringVal(meta, "name"); n != "" {
 		cnt := len([]rune(n))
 		if cnt < 2 || cnt > 20 {
@@ -362,53 +370,51 @@ func validateConnectorMeta(meta map[string]interface{}, rep *ConnectorReport) ma
 		}
 	}
 
-	// description 长度 20~100
+	// description 长度：仅提示，不阻断（内容允许为空）
 	for _, f := range []string{"description_zh", "description_en", "description"} {
 		if d := stringVal(meta, f); d != "" {
 			cnt := len([]rune(d))
 			if cnt < 20 || cnt > 100 {
-				rep.add(LevelWarn, "META-04", f,
+				rep.add(LevelInfo, "META-04", f,
 					fmt.Sprintf("%s 长度 %d 字符，规范建议 20~100", f, cnt),
 					"说明核心功能，控制在 20~100 字符")
 			}
 		}
 	}
 
-	// 示例 2~5 个
-	for _, pair := range [][2]string{{"examples_zh", "中文"}, {"examples_en", "英文"}} {
-		key, lang := pair[0], pair[1]
-		ex := stringSlice(meta, key)
-		if len(ex) == 0 {
-			rep.add(LevelError, "META-05", key, "缺少使用示例 "+key+"（"+lang+"）",
-				"提供 2~5 个"+lang+"使用示例，帮助用户理解能力")
+	// examples：只校验类型（数组）与元素类型（字符串），允许为空数组
+	for _, key := range []string{"examples_zh", "examples_en"} {
+		v, exists := meta[key]
+		if !exists {
+			continue // 非必填
+		}
+		arr, ok := v.([]interface{})
+		if !ok {
+			rep.add(LevelError, "META-05", key,
+				key+" 类型应为数组",
+				"改为字符串数组，如 [\"示例一\", \"示例二\"]")
 			continue
 		}
-		if len(ex) < 2 {
-			rep.add(LevelWarn, "META-05", key,
-				fmt.Sprintf("%s 只有 %d 个示例，规范建议 2~5 个", key, len(ex)),
-				"补充更多示例")
-		}
-		if len(ex) > 5 {
-			rep.add(LevelWarn, "META-05", key,
-				fmt.Sprintf("%s 有 %d 个示例，超过建议上限 5 个", key, len(ex)),
-				"精简到 5 个以内")
-		}
-		for i, s := range ex {
-			if strings.TrimSpace(s) == "" {
-				rep.add(LevelWarn, "META-05", fmt.Sprintf("%s[%d]", key, i), "示例内容为空", "填写实际用法示例")
+		for i, el := range arr {
+			if _, ok := el.(string); !ok {
+				rep.add(LevelError, "META-05", fmt.Sprintf("%s[%d]", key, i),
+					"数组元素类型应为 string", "改为字符串")
 			}
+		}
+		if len(arr) > 5 {
+			rep.add(LevelInfo, "META-05", key,
+				fmt.Sprintf("%s 有 %d 个示例，规范建议 2~5 个", key, len(arr)),
+				"精简到 5 个以内")
 		}
 	}
 
-	// version 语义化
+	// version 语义化（未填写不报错，允许为空）
 	if v := stringVal(meta, "version"); v != "" {
 		if !semverRe.MatchString(v) {
 			rep.add(LevelWarn, "META-06", "version",
 				fmt.Sprintf("version %q 不是语义化版本号", v),
 				"使用 x.y.z 格式，如 \"1.0.0\"")
 		}
-	} else {
-		rep.add(LevelWarn, "META-06", "version", "未声明 version", "建议填写语义化版本号并在每次更新时递增")
 	}
 
 	// auth_mode 取值
@@ -470,52 +476,80 @@ func validateMCPConfig(files map[string]*zip.File, rep *ConnectorReport, meta ma
 		urlStr := stringVal(cfg, "url")
 		cmd := stringVal(cfg, "command")
 
-		// 传输类型判定
+		// 字段类型校验（存在则必须是 string）
+		for _, f := range []string{"type", "url", "command"} {
+			if v, exists := cfg[f]; exists {
+				if _, ok := v.(string); !ok {
+					rep.add(LevelError, "MCP-03", key+"."+f, f+" 类型应为 string", "改为字符串")
+				}
+			}
+		}
+		if v, exists := cfg["args"]; exists {
+			if _, ok := v.([]interface{}); !ok {
+				rep.add(LevelError, "MCP-03", key+".args", "args 类型应为数组", "改为字符串数组")
+			}
+		}
+		if v, exists := cfg["headers"]; exists {
+			if _, ok := v.(map[string]interface{}); !ok {
+				rep.add(LevelError, "MCP-03", key+".headers", "headers 类型应为对象", "改为键值对对象")
+			}
+		}
+		if v, exists := cfg["env"]; exists {
+			if _, ok := v.(map[string]interface{}); !ok {
+				rep.add(LevelError, "MCP-03", key+".env", "env 类型应为对象", "改为键值对对象")
+			}
+		}
+
+		// 传输类型判定：只校验 type 取值与「是否声明」的格式要求
 		switch typ {
 		case "sse", "streamableHttp":
-			if urlStr == "" {
-				rep.add(LevelError, "MCP-05", key+".url", typ+" 类型必须提供 url", "补充 MCP Server 地址")
+			// url 键必须存在（内容允许为空）
+			if _, exists := cfg["url"]; !exists {
+				rep.add(LevelError, "MCP-05", key+".url", typ+" 类型需声明 url 字段",
+					"补充 url 字段，内容可为空")
 			}
 		case "stdio":
-			if cmd == "" {
-				rep.add(LevelError, "MCP-06", key+".command", "stdio 类型必须提供 command", "补充启动命令，如 npx / uvx")
+			if _, exists := cfg["command"]; !exists {
+				rep.add(LevelError, "MCP-06", key+".command", "stdio 类型需声明 command 字段",
+					"补充 command 字段，内容可为空")
 			}
 		case "":
-			if cmd == "" && urlStr == "" {
-				rep.add(LevelError, "MCP-07", key, "无法判断传输方式：既无 type，也无 command/url",
-					"显式声明 type：sse / streamableHttp / stdio")
-			}
+			rep.add(LevelError, "MCP-07", key,
+				"缺少 type 字段",
+				"显式声明 type：sse / streamableHttp / stdio")
 		default:
 			rep.add(LevelError, "MCP-07", key+".type",
 				fmt.Sprintf("type %q 非法", typ),
 				"仅支持 sse / streamableHttp / stdio")
 		}
 
-		// URL 必须 HTTPS
+		// URL 协议格式（非空时校验）
 		if urlStr != "" {
 			if strings.HasPrefix(urlStr, "http://") {
 				rep.add(LevelError, "MCP-08", key+".url",
 					"远程 MCP 地址使用了 http://",
 					"生产环境必须使用 HTTPS（规范安全要求）")
-			} else if !strings.HasPrefix(urlStr, "https://") && !strings.Contains(urlStr, "${") {
+			} else if !strings.Contains(urlStr, "${") &&
+				!strings.HasPrefix(urlStr, "https://") {
 				rep.add(LevelWarn, "MCP-08", key+".url",
-					"URL 不是 HTTPS 地址且不含变量占位符",
+					"URL 既非 HTTPS 也未使用变量占位符",
 					"确认是否为本地调试地址；生产环境需 HTTPS")
 			}
 		}
 
-		// stdio 用 npx/node 时建议声明 runtime
-		if typ == "stdio" && cmd != "" {
-			if (cmd == "npx" || cmd == "node" || cmd == "npm") && objVal(cfg, "runtime") == nil {
-				rep.add(LevelWarn, "MCP-09", key+".runtime",
-					"stdio 通过 "+cmd+" 启动但未声明 runtime",
-					"声明 \"runtime\": {\"type\":\"node\"} 可让客户端托管 Node 运行时（v5.0.0+）")
-			}
+		// stdio 用 npx/node 时建议声明 runtime（提示）
+		if typ == "stdio" && (cmd == "npx" || cmd == "node" || cmd == "npm") && objVal(cfg, "runtime") == nil {
+			rep.add(LevelInfo, "MCP-09", key+".runtime",
+				"stdio 通过 "+cmd+" 启动但未声明 runtime",
+				"声明 \"runtime\": {\"type\":\"node\"} 可让客户端托管 Node 运行时（v5.0.0+）")
 		}
 
-		// timeout 合理性
-		if tv, ok := cfg["timeout"].(float64); ok {
-			if tv < 1000 || tv > 300000 {
+		// timeout 类型与范围（提示）
+		if v, exists := cfg["timeout"]; exists {
+			tv, ok := v.(float64)
+			if !ok {
+				rep.add(LevelError, "MCP-10", key+".timeout", "timeout 类型应为数字", "改为毫秒数，如 30000")
+			} else if tv < 1000 || tv > 300000 {
 				rep.add(LevelInfo, "MCP-10", key+".timeout",
 					fmt.Sprintf("timeout=%v ms 超出常见范围", tv), "建议 30000 左右")
 			}
@@ -543,49 +577,78 @@ func validateTokenMode(files map[string]*zip.File, rep *ConnectorReport, mcpRaw 
 		return
 	}
 
-	// 必填项
+	// 顶层字段：只校验是否存在与类型，内容允许为空
 	for _, f := range []string{"title", "description", "fields"} {
-		if _, ok := schema[f]; !ok {
+		v, exists := schema[f]
+		if !exists {
 			rep.add(LevelError, "TOK-01", "token-schema.json."+f,
-				"token-schema.json 缺少必填字段 "+f,
-				"按规范补充 title / description / fields")
+				"token-schema.json 缺少字段 "+f,
+				"按规范补充 title / description / fields，内容可为空")
+			continue
+		}
+		if f == "fields" {
+			if _, ok := v.([]interface{}); !ok {
+				rep.add(LevelError, "TOK-01", "token-schema.json.fields",
+					"fields 类型应为数组", "改为数组，如 [{...}]")
+			}
+		} else if _, ok := v.(string); !ok {
+			rep.add(LevelError, "TOK-01", "token-schema.json."+f,
+				f+" 类型应为 string", "改为字符串类型")
 		}
 	}
 
-	// fields 校验
+	// fields 校验：只检查结构与类型
 	keys := map[string]bool{}
 	if rawFields, ok := schema["fields"].([]interface{}); ok {
-		if len(rawFields) == 0 {
-			rep.add(LevelError, "TOK-02", "fields", "fields 至少需要一项", "补充凭证字段")
-		}
 		for i, rf := range rawFields {
 			fd, ok := rf.(map[string]interface{})
 			if !ok {
+				rep.add(LevelError, "TOK-02", fmt.Sprintf("fields[%d]", i),
+					"数组元素应为对象", "按规范提供 {\"key\":...} 结构")
 				continue
 			}
 			key := stringVal(fd, "key")
-			label := stringVal(fd, "label")
 			typ := stringVal(fd, "type")
 			where := fmt.Sprintf("fields[%d]", i)
 
-			if key == "" {
-				rep.add(LevelError, "TOK-03", where+".key", "字段缺少 key", "填写 key，需与 mcp.json 的 ${VAR} 一致")
-			} else {
-				keys[key] = true
+			// key 存在且为字符串；内容允许为空
+			if v, exists := fd["key"]; !exists {
+				rep.add(LevelError, "TOK-03", where+".key", "字段缺少 key",
+					"补充 key，需与 mcp.json 的 ${VAR} 一致")
+			} else if _, ok := v.(string); !ok {
+				rep.add(LevelError, "TOK-03", where+".key", "key 类型应为 string", "改为字符串")
+			} else if key != "" {
+				keys[key] = true // 仅非空 key 参与占位符比对
 			}
-			if label == "" {
-				rep.add(LevelWarn, "TOK-03", where+".label", "字段缺少 label", "补充输入框标签")
+
+			// label 存在时校验类型
+			if v, exists := fd["label"]; exists {
+				if _, ok := v.(string); !ok {
+					rep.add(LevelWarn, "TOK-03", where+".label", "label 类型应为 string", "改为字符串")
+				}
 			}
+
+			// type 取值
 			if typ != "text" && typ != "password" {
-				rep.add(LevelError, "TOK-04", where+".type",
-					fmt.Sprintf("type %q 非法", typ), "仅支持 \"text\" 或 \"password\"")
+				if typ == "" {
+					rep.add(LevelError, "TOK-04", where+".type", "缺少 type 字段",
+						"必填，取值 \"text\" 或 \"password\"")
+				} else {
+					rep.add(LevelError, "TOK-04", where+".type",
+						fmt.Sprintf("type %q 非法", typ), "仅支持 \"text\" 或 \"password\"")
+				}
 			}
-			if _, ok := fd["required"].(bool); !ok {
-				rep.add(LevelWarn, "TOK-05", where+".required", "缺少 required 布尔值", "明确该字段是否必填")
+
+			// required 存在时校验类型
+			if v, exists := fd["required"]; exists {
+				if _, ok := v.(bool); !ok {
+					rep.add(LevelWarn, "TOK-05", where+".required", "required 类型应为布尔值", "改为 true / false")
+				}
 			}
-			// 敏感字段应为 password
+
+			// 敏感字段应为 password（安全要求，属格式规则）
 			if typ == "text" {
-				lower := strings.ToLower(key + " " + label)
+				lower := strings.ToLower(key + " " + stringVal(fd, "label"))
 				if strings.Contains(lower, "token") || strings.Contains(lower, "secret") ||
 					strings.Contains(lower, "password") || strings.Contains(lower, "key") {
 					rep.add(LevelError, "TOK-06", where+".type",
@@ -646,15 +709,18 @@ func validateServerAuth(meta map[string]interface{}, rep *ConnectorReport, mcpRa
 	}
 	authType := stringVal(sa, "auth_type")
 	if authType != "mcp_oauth" && authType != "oauth2_code" {
-		rep.add(LevelError, "SA-02", "server_auth.auth_type",
-			fmt.Sprintf("auth_type %q 非法", authType),
+		msg := fmt.Sprintf("auth_type %q 非法", authType)
+		if authType == "" {
+			msg = "缺少 auth_type 字段"
+		}
+		rep.add(LevelError, "SA-02", "server_auth.auth_type", msg,
 			"动态注册填 \"mcp_oauth\"，预注册填 \"oauth2_code\"")
 		return
 	}
 
 	data := objVal(sa, "data")
 	if data == nil {
-		rep.add(LevelError, "SA-03", "server_auth.data", "缺少 data 配置", "按规范填写 data 对象")
+		rep.add(LevelError, "SA-03", "server_auth.data", "缺少 data 字段", "按规范填写 data 对象，内容可为空")
 		return
 	}
 
@@ -670,13 +736,13 @@ func validateServerAuth(meta map[string]interface{}, rep *ConnectorReport, mcpRa
 		mo := objVal(data, "mcp_oauth")
 		if mo == nil {
 			rep.add(LevelError, "SA-05", "server_auth.data.mcp_oauth",
-				"mcp_oauth 模式缺少 data.mcp_oauth", "补充 server_url")
+				"mcp_oauth 模式缺少 data.mcp_oauth 字段", "补充 mcp_oauth 对象，内容可为空")
 			return
 		}
 		su := stringVal(mo, "server_url")
-		if su == "" {
+		if _, exists := mo["server_url"]; !exists {
 			rep.add(LevelError, "SA-05", "server_auth.data.mcp_oauth.server_url",
-				"缺少 server_url", "填写 OAuth 受保护资源地址（一般与 MCP URL 相同）")
+				"缺少 server_url 字段", "补充 server_url 字段，内容可为空")
 		} else if strings.HasPrefix(su, "http://") {
 			rep.add(LevelError, "SA-06", "server_auth.data.mcp_oauth.server_url",
 				"server_url 使用了 http://", "所有 OAuth 端点强制 HTTPS")
@@ -706,35 +772,36 @@ func validateServerAuth(meta map[string]interface{}, rep *ConnectorReport, mcpRa
 		o2 := objVal(data, "oauth2")
 		if o2 == nil {
 			rep.add(LevelError, "SA-09", "server_auth.data.oauth2",
-				"oauth2_code 模式缺少 data.oauth2", "补充 client_id / client_secret / auth_url / token_url")
+				"oauth2_code 模式缺少 data.oauth2 字段", "补充 oauth2 对象，内容可为空")
 			return
 		}
+		// 只校验字段是否声明（内容允许为空）
 		for _, f := range []string{"client_id", "client_secret", "auth_url", "token_url"} {
-			if strings.TrimSpace(stringVal(o2, f)) == "" {
+			if _, exists := o2[f]; !exists {
 				rep.add(LevelError, "SA-09", "server_auth.data.oauth2."+f,
-					"oauth2 缺少必填字段 "+f, "按规范补充")
+					"oauth2 缺少字段 "+f, "补充该字段，内容可为空")
 			}
 		}
-		// 端点 HTTPS
+		// 端点协议格式（非空时校验）
 		for _, f := range []string{"auth_url", "token_url"} {
 			if u := stringVal(o2, f); strings.HasPrefix(u, "http://") {
 				rep.add(LevelError, "SA-10", "server_auth.data.oauth2."+f,
 					f+" 使用了 http://", "授权端点强制 HTTPS")
 			}
 		}
-		// provider_config 必填
+		// provider_config：预注册必需
 		pc := objVal(data, "provider_config")
 		if pc == nil {
 			rep.add(LevelError, "SA-11", "server_auth.data.provider_config",
-				"缺少 provider_config", "预注册模式需提供 provider_config 控制换票与刷新行为")
+				"缺少 provider_config 字段", "预注册模式需提供该对象，内容可为空")
 		} else {
 			for _, f := range []string{"auth_type", "authorize_url", "token_endpoint"} {
-				if strings.TrimSpace(stringVal(pc, f)) == "" {
+				if _, exists := pc[f]; !exists {
 					rep.add(LevelError, "SA-11", "server_auth.data.provider_config."+f,
-						"provider_config 缺少必填字段 "+f, "按规范补充")
+						"provider_config 缺少字段 "+f, "补充该字段，内容可为空")
 				}
 			}
-			// token_auth_method 取值
+			// 枚举取值校验
 			if m := stringVal(pc, "token_auth_method"); m != "" && m != "body" && m != "basic_auth" {
 				rep.add(LevelError, "SA-12", "server_auth.data.provider_config.token_auth_method",
 					fmt.Sprintf("token_auth_method %q 非法", m), "仅支持 \"body\" 或 \"basic_auth\"")
@@ -769,13 +836,18 @@ func validateCLIConfig(files map[string]*zip.File, rep *ConnectorReport, meta ma
 	checkPlatformCommands(raw, "status", "CLI-03", true, rep)
 	checkPlatformCommands(raw, "unAuth", "CLI-04", true, rep)
 
-	// auth：可选，可为对象或数组（多步）
+	// auth：可选，可为对象或数组（多步）；只校验结构
 	switch a := raw["auth"].(type) {
 	case map[string]interface{}:
 		for _, p := range platforms {
-			if strings.TrimSpace(stringVal(a, p)) == "" {
-				rep.add(LevelError, "CLI-05", "auth."+p, "auth 缺少平台命令 "+p,
-					"补充该平台的认证命令（无认证需求可省略整个 auth）")
+			v, exists := a[p]
+			if !exists {
+				rep.add(LevelError, "CLI-05", "auth."+p, "auth 缺少平台字段 "+p,
+					"补充该平台字段，内容可为空（无认证需求可省略整个 auth）")
+				continue
+			}
+			if _, ok := v.(string); !ok {
+				rep.add(LevelError, "CLI-05", "auth."+p, "auth."+p+" 类型应为 string", "改为字符串")
 			}
 		}
 	case []interface{}:
@@ -785,6 +857,7 @@ func validateCLIConfig(files map[string]*zip.File, rep *ConnectorReport, meta ma
 		for i, st := range a {
 			step, ok := st.(map[string]interface{})
 			if !ok {
+				rep.add(LevelError, "CLI-05", fmt.Sprintf("auth[%d]", i), "数组元素应为对象", "按规范提供命令对象")
 				continue
 			}
 			cmdObj := objVal(step, "command")
@@ -794,13 +867,23 @@ func validateCLIConfig(files map[string]*zip.File, rep *ConnectorReport, meta ma
 				continue
 			}
 			for _, p := range platforms {
-				if strings.TrimSpace(stringVal(cmdObj, p)) == "" {
+				v, exists := cmdObj[p]
+				if !exists {
 					rep.add(LevelError, "CLI-05", fmt.Sprintf("auth[%d].command.%s", i, p),
-						"多步认证缺少平台命令 "+p, "补充该平台命令")
+						"多步认证缺少平台字段 "+p, "补充该平台字段，内容可为空")
+					continue
+				}
+				if _, ok := v.(string); !ok {
+					rep.add(LevelError, "CLI-05", fmt.Sprintf("auth[%d].command.%s", i, p),
+						"类型应为 string", "改为字符串")
 				}
 			}
-			if objVal(step, "skipIf") != nil {
-				// skipIf 也应为平台命令对象
+			// skipIf 存在时校验类型
+			if v, exists := step["skipIf"]; exists {
+				if _, ok := v.(map[string]interface{}); !ok {
+					rep.add(LevelError, "CLI-05", fmt.Sprintf("auth[%d].skipIf", i),
+						"skipIf 类型应为对象", "改为 {darwin,linux,win32} 形式")
+				}
 			}
 		}
 		isMulti("cli.authMultiStep", rep)
@@ -886,21 +969,28 @@ func validateCLIConfig(files map[string]*zip.File, rep *ConnectorReport, meta ma
 		}
 	}
 
-	// versionCheck 校验
+	// versionCheck 校验（只校验结构）
 	if vc := objVal(raw, "versionCheck"); vc != nil {
 		isMulti("cli.versionCheck", rep)
 		cmd := objVal(vc, "command")
 		if cmd == nil {
-			rep.add(LevelError, "CLI-12", "versionCheck.command", "缺少 command", "提供获取版本号的平台命令")
+			rep.add(LevelError, "CLI-12", "versionCheck.command", "缺少 command 字段", "提供 command 对象，内容可为空")
 		} else {
 			for _, p := range platforms {
-				if strings.TrimSpace(stringVal(cmd, p)) == "" {
-					rep.add(LevelError, "CLI-12", "versionCheck.command."+p, "缺少平台命令 "+p, "补充")
+				v, exists := cmd[p]
+				if !exists {
+					rep.add(LevelError, "CLI-12", "versionCheck.command."+p, "缺少平台字段 "+p,
+						"补充该字段，内容可为空")
+					continue
+				}
+				if _, ok := v.(string); !ok {
+					rep.add(LevelError, "CLI-12", "versionCheck.command."+p, "类型应为 string", "改为字符串")
 				}
 			}
 		}
-		if mv := stringVal(vc, "minVersion"); mv == "" {
-			rep.add(LevelError, "CLI-12", "versionCheck.minVersion", "缺少 minVersion", "填写最低要求版本")
+		if _, exists := vc["minVersion"]; !exists {
+			rep.add(LevelError, "CLI-12", "versionCheck.minVersion", "缺少 minVersion 字段",
+				"补充该字段，内容可为空")
 		}
 		if vp := stringVal(vc, "versionPattern"); vp != "" {
 			if _, err := regexp.Compile(vp); err != nil {
@@ -927,22 +1017,31 @@ func validateCLIConfig(files map[string]*zip.File, rep *ConnectorReport, meta ma
 	}
 }
 
+// checkPlatformCommands 校验平台命令字段的结构（不校验命令内容是否为空）
 func checkPlatformCommands(cfg map[string]interface{}, field, rule string, required bool, rep *ConnectorReport) {
 	obj := objVal(cfg, field)
 	if obj == nil {
+		if _, exists := cfg[field]; exists {
+			rep.add(LevelError, rule, field, field+" 类型应为对象", "改为 {darwin,linux,win32} 形式的对象")
+			return
+		}
 		if required {
-			rep.add(LevelError, rule, field, "缺少 "+field+" 配置", "按规范补充各平台命令")
+			rep.add(LevelError, rule, field, "缺少 "+field+" 字段", "按规范补充，内容可为空")
 		}
 		return
 	}
+	// 只校验各平台键存在且为字符串
 	for _, p := range platforms {
-		if strings.TrimSpace(stringVal(obj, p)) == "" {
-			lv := LevelError
-			if !required {
-				lv = LevelWarn
+		v, exists := obj[p]
+		if !exists {
+			if required {
+				rep.add(LevelError, rule, field+"."+p, field+" 缺少平台字段 "+p,
+					"补充 "+p+" 字段，内容可为空")
 			}
-			rep.add(lv, rule, field+"."+p, field+" 缺少平台命令 "+p,
-				"补充该平台命令（至少需支持 darwin 与 linux）")
+			continue
+		}
+		if _, ok := v.(string); !ok {
+			rep.add(LevelError, rule, field+"."+p, field+"."+p+" 类型应为 string", "改为字符串")
 		}
 	}
 }
@@ -1043,19 +1142,20 @@ func validateSkills(files map[string]*zip.File, rep *ConnectorReport, scheme str
 				"文件开头需写 ---\\nname: xxx\\ndescription: xxx\\n---")
 			continue
 		}
-		name := meta["name"]
-		desc := meta["description"]
-		if strings.TrimSpace(name) == "" {
-			rep.add(LevelError, "SKILL-04", p, "frontmatter 缺少 name", "补充 Skill 名称（kebab-case）")
-		} else if !kebabRe.MatchString(name) {
+		name, hasName := meta["name"]
+		_, hasDesc := meta["description"]
+		// 只校验字段是否存在；内容允许为空
+		if !hasName {
+			rep.add(LevelError, "SKILL-04", p, "frontmatter 缺少 name 字段", "补充 name 字段，内容可为空")
+		} else if strings.TrimSpace(name) != "" && !kebabRe.MatchString(name) {
 			rep.add(LevelWarn, "SKILL-04", p,
 				fmt.Sprintf("Skill name %q 不是 kebab-case", name), "改为小写字母与连字符")
 		}
-		if strings.TrimSpace(desc) == "" {
-			rep.add(LevelError, "SKILL-04", p, "frontmatter 缺少 description", "简明概括能力范围")
+		if !hasDesc {
+			rep.add(LevelError, "SKILL-04", p, "frontmatter 缺少 description 字段", "补充 description 字段，内容可为空")
 		}
 
-		// 内容充实度
+		// 内容充实度：仅提示
 		body := content
 		if i := strings.Index(content, "---"); i >= 0 {
 			if j := strings.Index(content[i+3:], "---"); j >= 0 {
@@ -1063,8 +1163,8 @@ func validateSkills(files map[string]*zip.File, rep *ConnectorReport, scheme str
 			}
 		}
 		if len([]rune(strings.TrimSpace(body))) < 80 {
-			rep.add(LevelWarn, "SKILL-05", p,
-				"Skill 正文内容过少",
+			rep.add(LevelInfo, "SKILL-05", p,
+				"Skill 正文内容较少",
 				"建议列出可用工具/命令、参数表格、使用示例与注意事项")
 		}
 	}
@@ -1269,9 +1369,10 @@ func validateVersionCompat(meta map[string]interface{}, files map[string]*zip.Fi
 	}
 
 	if declared == "" {
-		rep.add(LevelError, "VER-02", "minWorkbuddyVersion",
+		// 未声明不阻断（允许留空），仅提示
+		rep.add(LevelInfo, "VER-02", "minWorkbuddyVersion",
 			fmt.Sprintf("使用了需要 v%s+ 的特性，但未声明 minWorkbuddyVersion", needStrict),
-			fmt.Sprintf("在 connector-meta.json 添加 \"minWorkbuddyVersion\": \"%s\"", needStrict))
+			fmt.Sprintf("如面向较新客户端，可在 connector-meta.json 添加 \"minWorkbuddyVersion\": \"%s\"", needStrict))
 		return
 	}
 	if !semverRe.MatchString(declared) {
