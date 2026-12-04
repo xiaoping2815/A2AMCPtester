@@ -13,10 +13,40 @@
 | MCP 测试 | `initialize` 握手、版本协商与回退、capabilities 判断、tools/resources/prompts 分页拉全、`tools/call` 试调用 |
 | **MCP OAuth** | **完整授权链路：401 探测 → RFC 9728 资源元数据 → RFC 8414 授权服务器元数据 → RFC 7591 动态注册(DCR) → RFC 7636 PKCE(S256) → 授权码换 token → 自动刷新** |
 | A2A 测试 | Agent Card 发现、`message/send`、`message/stream`（含状态序列） |
+| **连接器校验** | **上传 WorkBuddy Connector zip，按开放平台交付规范离线校验：包结构、元信息、MCP/CLI 配置、凭证表单、Skill 文档、服务端授权、安全扫描、版本兼容性** |
 | 凭据 | Bearer（支持 `env:变量名` 引用）、OAuth 授权（凭据持久化到配置） |
 | 环境 | `profile`（dev/pre/prod）常驻显示，生产环境执行需二次确认 |
 | 报告 | 单文件 HTML（亮色 CSS，KPI + 汇总 + 明细） |
 | 内置服务 | 可选 Bearer 鉴权、可配监听地址、并发上限、端口自动回退 |
+
+## 连接器（Connector）包校验
+
+按 [WorkBuddy 开放平台《连接器》规范](https://open.workbuddy.cn/docs/connector) 校验待提交的 Connector 包。**全部本地解析，不上传任何文件。**
+
+在「连接器」页选择 zip 包即可，也可用命令行：
+
+```bash
+a2amcp-tester --cli connector ./my-connector.zip
+```
+
+输出评分（0-100）、阻断性问题、警告与修复建议；有阻断问题时 CLI 退出码为 1，可直接接入提交流水线。
+
+**检查项**
+
+| 类别 | 覆盖内容 |
+|---|---|
+| 包结构 | `connector-meta.json` 存在且为合法 JSON；`mcp.json`/`cli.json` 二选一；自动剥离 zip 顶层目录 |
+| 元信息 | 必填字段、`source` 命名（kebab-case/全局唯一）、`name` 2~20 字符、描述 20~100 字符、示例 2~5 个、`version` 语义化 |
+| MCP 配置 | 仅允许一个 Server、key 命名、传输类型（sse/streamableHttp/stdio）、必填 `url`/`command`、**强制 HTTPS**、`npm` 启动建议声明 `runtime` |
+| CLI 配置 | `init`/`status`/`unAuth` 三平台命令完整、`type` 必须为 `cli`、`auth` 支持多步数组、`statusMatch` 与 `statusMatchJson` 互斥、`authQrModal` 与 `authDeviceFlow` 互斥、正则合法性 |
+| 凭证表单 | `token-schema.json` 必填项、字段 `type` 合法、敏感字段必须用 `password`、**`${VAR}` 占位符与 `fields[].key` 双向一致性** |
+| 服务端授权 | `mcp_oauth` 的 `server_url` 与 scopes；`oauth2_code` 的 client 信息与 `provider_config`；禁止填写系统维护字段（`scope`/`owner_id` 等） |
+| Skill 文档 | CLI 方案必须提供；frontmatter 的 `name`/`description`；目录 kebab-case；正文充实度 |
+| 图标 | `icon.svg`/`icon.png` 存在与有效性 |
+| 安全 | 私钥、AWS/GitHub/OpenAI/Slack Token、JWT、高熵密钥的字面量（自动放行 `${VAR}` 与示例占位符） |
+| 版本兼容 | 按所用特性推算 `minWorkbuddyVersion` 下限，检查声明是否满足；`max ≥ min` |
+
+> 规则编号（如 `META-02`、`MCP-08`、`TOK-07`、`SA-05`、`SEC-01`、`VER-03`）对应规范条目，便于对照修改。
 
 ## OAuth 保护的 MCP 服务
 
@@ -142,6 +172,7 @@ GUI 顶部「检查更新」会查 GitHub 最新 Release：
 | `--cli mcp <url>` | 测试单个 MCP Server |
 | `--cli a2a <url>` | 测试单个 A2A Agent |
 | `--cli oauth <url>` | 执行 OAuth 授权（发现→DCR→PKCE→换 token），可加 `--save` 写入配置 |
+| `--cli connector <zip>` | 校验 Connector 交付包，有阻断问题时退出码 1 |
 | `--cli all` | 批量测试并导出 HTML 报告 |
 | `--cli report` | 批量测试并导出 HTML 报告 |
 | `--cli serve` | 以 MCP Server 形式常驻 |
@@ -168,11 +199,12 @@ GUI 顶部「检查更新」会查 GitHub 最新 Release：
 | `config.go` | AppConfig / AuthConfig / env 凭据 / 校验 |
 | `mcp.go` | MCP 版本协商 / capabilities / 分页 / tools/call / 报告 |
 | `oauth.go` | **OAuth 2.1 客户端：元数据发现 / DCR / PKCE / token 交换与刷新** |
+| `connector.go` | **Connector 交付包校验：结构 / 元信息 / 配置 / 凭证 / Skill / 安全 / 版本** |
 | `a2a.go` | A2A 卡片 / message/send / stream 状态序列 / 报告 |
 | `server.go` | 内置 MCP Server（net/http / 鉴权 / 限流 / 端口回退） |
 | `report.go` | HTML 报告渲染 / history |
 | `cli.go` | CLI 模式 |
-| `zz_regression_test.go` / `oauth_test.go` | 回归测试（配置、服务、OAuth 全链路） |
+| `zz_regression_test.go` / `oauth_test.go` / `connector_test.go` | 回归测试（配置、服务、OAuth 全链路、Connector 规范） |
 | `frontend/dist/index.html` | 四页 UI（React + Ant Design） |
 
 ## 文档

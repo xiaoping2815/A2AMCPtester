@@ -3,7 +3,7 @@ import { ConfigProvider, Layout, Tabs, Table, Button, Modal, Form, Input, InputN
 import {
   PlusOutlined, DeleteOutlined, PlayCircleOutlined, ToolOutlined,
   ExportOutlined, ApiOutlined, ThunderboltOutlined, HistoryOutlined,
-  SyncOutlined,
+  SyncOutlined, FolderOpenOutlined,
 } from '@ant-design/icons'
 import zhCN from 'antd/locale/zh_CN'
 
@@ -54,6 +54,7 @@ export default function App() {
   const items = [
     { key: 'mcp', label: 'MCP', children: <MCPPage config={config} onRefresh={refresh} onSave={handleSave} /> },
     { key: 'a2a', label: 'A2A', children: <A2APage config={config} onRefresh={refresh} onSave={handleSave} /> },
+    { key: 'connector', label: '连接器', children: <ConnectorPage /> },
     { key: 'openai', label: 'OpenAI', children: <OpenAIPage config={config} onRefresh={refresh} onSave={handleSave} /> },
     { key: 'service', label: '服务', children: <ServicePage /> },
   ]
@@ -67,13 +68,15 @@ export default function App() {
         </Header>
         <Content style={{ padding: 16, overflow: 'auto', background: '#f8f9fb' }}>
           <div style={{ display: 'block', marginBottom: 8 }}>
-            <button
-              type="button"
-              style={{ padding: '4px 12px', borderRadius: 6, border: '1px solid #3b82f6', background: '#3b82f6', color: '#fff', cursor: 'pointer', marginRight: 8 }}
-              onClick={async () => {
-                message.info(await call('ExportReport', activeTab === 'service' ? 'all' : activeTab === 'a2a' ? 'A2A' : activeTab === 'openai' ? 'OpenAI' : 'MCP'))
-              }}
-            >导出 HTML</button>
+            {activeTab !== 'connector' && (
+              <button
+                type="button"
+                style={{ padding: '4px 12px', borderRadius: 6, border: '1px solid #3b82f6', background: '#3b82f6', color: '#fff', cursor: 'pointer', marginRight: 8 }}
+                onClick={async () => {
+                  message.info(await call('ExportReport', activeTab === 'service' ? 'all' : activeTab === 'a2a' ? 'A2A' : activeTab === 'openai' ? 'OpenAI' : 'MCP'))
+                }}
+              >导出 HTML</button>
+            )}
             <button
               type="button"
               style={{ padding: '4px 12px', borderRadius: 6, border: '1px solid #3b82f6', background: '#fff', color: '#3b82f6', cursor: 'pointer' }}
@@ -497,6 +500,139 @@ function OpenAIPage({ config, onSave }) {
             <Form.Item name="max" label="max_tokens（0 = 不传）"><Input placeholder="0" /></Form.Item>
           </Form>
         </Modal>
+    </div>
+  )
+}
+
+// ─── 连接器校验页 ──────────────────────────────────────────────────────────
+
+function ConnectorPage() {
+  const [loading, setLoading] = useState(false)
+  const [report, setReport] = useState(null)
+
+  const pickAndValidate = async () => {
+    setLoading(true)
+    try {
+      const msg = await call('PickAndValidateConnector')
+      if (!msg) { setLoading(false); return } // 用户取消
+      const rep = await call('GetConnectorReport')
+      if (rep && typeof rep === 'object') setReport(rep)
+      if (rep?.ok) message.success('校验通过')
+      else if (rep) message.warning(`发现 ${rep.errors} 个阻断性问题`)
+    } catch (e) {
+      message.error('校验失败: ' + e)
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const levelMeta = {
+    error: { color: 'red', label: '阻断', icon: '❌' },
+    warn: { color: 'orange', label: '警告', icon: '⚠️' },
+    info: { color: 'blue', label: '提示', icon: 'ℹ️' },
+  }
+
+  const issueColumns = [
+    { title: '等级', dataIndex: 'level', width: 82, render: (v) => {
+      const m = levelMeta[v] || levelMeta.info
+      return <Tag color={m.color}>{m.label}</Tag>
+    }},
+    { title: '规则', dataIndex: 'rule', width: 96, render: v => <code style={{ fontSize: 12 }}>{v}</code> },
+    { title: '位置', dataIndex: 'field', width: 200, ellipsis: true, render: v => <span style={{ fontSize: 12, color: '#59616e' }}>{v}</span> },
+    { title: '问题', dataIndex: 'msg', render: v => <span style={{ fontSize: 13 }}>{v}</span> },
+    { title: '修复建议', dataIndex: 'advice', render: v => <span style={{ fontSize: 12, color: '#6b7280' }}>{v}</span> },
+  ]
+
+  const scoreColor = !report ? '#8b95a5' : report.score >= 90 ? '#10b981' : report.score >= 60 ? '#f59e0b' : '#ef4444'
+
+  return (
+    <div>
+      <Card size="small" style={{ marginBottom: 16 }}>
+        <Space direction="vertical" size="small" style={{ width: '100%' }}>
+          <Space wrap>
+            <Button type="primary" icon={<FolderOpenOutlined />} loading={loading} onClick={pickAndValidate}>
+              选择 Connector 包（.zip）
+            </Button>
+            {report && (
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                {report.zip_path}
+              </Text>
+            )}
+          </Space>
+          <Text type="secondary" style={{ fontSize: 12 }}>
+            按 WorkBuddy 开放平台《连接器》交付规范校验：包结构、元信息、MCP/CLI 配置、凭证表单、
+            Skill 文档、服务端授权、安全要求与版本兼容性。全部本地解析，不上传任何文件。
+          </Text>
+        </Space>
+      </Card>
+
+      {!report && (
+        <Card size="small">
+          <Empty description="尚未校验，点击上方按钮选择 zip 包" />
+        </Card>
+      )}
+
+      {report && (
+        <>
+          <Card size="small" style={{ marginBottom: 16 }}>
+            <Space size="large" wrap align="center">
+              <div style={{ textAlign: 'center' }}>
+                <div style={{ fontSize: 32, fontWeight: 700, color: scoreColor, lineHeight: 1.1 }}>
+                  {report.score}
+                </div>
+                <div style={{ fontSize: 12, color: '#8b95a5' }}>评分</div>
+              </div>
+              <Divider type="vertical" style={{ height: 48 }} />
+              <div>
+                <Space size="small" wrap>
+                  <Tag color={report.ok ? 'success' : 'error'}>
+                    {report.ok ? '可以提交' : '需修复'}
+                  </Tag>
+                  <Tag color="red">阻断 {report.errors}</Tag>
+                  <Tag color="orange">警告 {report.warnings}</Tag>
+                  <Tag color="blue">{report.scheme === 'mcp' ? 'MCP + Skill' : report.scheme === 'cli' ? 'CLI + Skill' : '未知方案'}</Tag>
+                </Space>
+                <div style={{ marginTop: 8, fontSize: 13 }}>
+                  <Text strong>{report.app_name || '-'}</Text>
+                  <Text type="secondary"> · source: </Text>
+                  <code style={{ fontSize: 12 }}>{report.source || '-'}</code>
+                  <Text type="secondary"> · v</Text>
+                  <Text>{report.version || '-'}</Text>
+                </div>
+                <div style={{ marginTop: 4, fontSize: 13 }}>{report.summary}</div>
+              </div>
+            </Space>
+          </Card>
+
+          {report.issues?.length > 0 ? (
+            <Card title={`问题清单（${report.issues.length}）`} size="small" style={{ marginBottom: 16 }}>
+              <Table
+                dataSource={report.issues.map((x, i) => ({ ...x, key: i }))}
+                columns={issueColumns}
+                size="small"
+                pagination={false}
+                rowKey="key"
+                scroll={{ x: 900 }}
+              />
+            </Card>
+          ) : (
+            <Card size="small" style={{ marginBottom: 16 }}>
+              <Alert type="success" showIcon message="全部检查项通过，未发现问题" />
+            </Card>
+          )}
+
+          <Card title={`包内文件（${report.files?.length || 0}）`} size="small">
+            <div style={{ maxHeight: 260, overflow: 'auto' }}>
+              {(report.files || []).map((f, i) => (
+                <div key={i} style={{ fontSize: 12, fontFamily: 'ui-monospace, Consolas, monospace', padding: '3px 0', borderBottom: '1px solid #f0f0f0', display: 'flex', justifyContent: 'space-between' }}>
+                  <span>{f.path}</span>
+                  <span style={{ color: '#8b95a5' }}>{f.size > 1024 ? (f.size / 1024).toFixed(1) + ' KB' : f.size + ' B'}</span>
+                </div>
+              ))}
+            </div>
+          </Card>
+        </>
+      )}
     </div>
   )
 }

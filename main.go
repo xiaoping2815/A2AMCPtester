@@ -13,6 +13,7 @@ import (
 	"github.com/wailsapp/wails/v2"
 	"github.com/wailsapp/wails/v2/pkg/options"
 	"github.com/wailsapp/wails/v2/pkg/options/assetserver"
+	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
 //go:embed all:frontend/dist
@@ -36,6 +37,9 @@ type App struct {
 	oauthAuthURL   string
 	oauthRedirect  string
 	oauthProgress  string
+
+	// 最近一次 Connector 包校验结果
+	lastConnector *ConnectorReport
 }
 
 func NewApp() *App {
@@ -453,6 +457,51 @@ func (a *App) RefreshOAuth(idx int) string {
 		return "刷新成功但保存失败: " + err.Error()
 	}
 	return "✅ token 已刷新"
+}
+
+// ─── Connector 校验 ───────────────────────────────────────────────────────
+
+// PickAndValidateConnector 打开文件选择框选 zip 并校验，返回文本报告。
+// 由前端调用；取消选择时返回空串。
+func (a *App) PickAndValidateConnector() (string, error) {
+	if a.ctx == nil {
+		return "", fmt.Errorf("窗口未就绪")
+	}
+	path, err := runtime.OpenFileDialog(a.ctx, runtime.OpenDialogOptions{
+		Title: "选择 Connector 包（.zip）",
+		Filters: []runtime.FileFilter{
+			{DisplayName: "Connector 包 (*.zip)", Pattern: "*.zip"},
+			{DisplayName: "所有文件", Pattern: "*.*"},
+		},
+	})
+	if err != nil {
+		return "", err
+	}
+	if path == "" {
+		return "", nil // 用户取消
+	}
+	rep := ValidateConnectorZip(path)
+	a.mu.Lock()
+	a.lastConnector = rep
+	a.mu.Unlock()
+	// 同时备份一份，刷新后可重新读取
+	return rep.FormatReport(), nil
+}
+
+// ValidateConnectorPath 校验指定路径的 zip（CLI/调试用）
+func (a *App) ValidateConnectorPath(path string) string {
+	rep := ValidateConnectorZip(path)
+	a.mu.Lock()
+	a.lastConnector = rep
+	a.mu.Unlock()
+	return rep.FormatReport()
+}
+
+// GetConnectorReport 返回最近一次校验的结构化结果（前端渲染用）
+func (a *App) GetConnectorReport() *ConnectorReport {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.lastConnector
 }
 
 // ─── 报告 ─────────────────────────────────────────────────────────────────
