@@ -4,9 +4,20 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      version:
+        description: '版本号（如 0.9.1），留空则只构建不进 Release'
+        required: false
+      skip_release:
+        description: '只构建不上传 Release（产物从 Artifacts 取）'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
+
+env:
+  APP_NAME: a2amcp-tester
 
 jobs:
   release-windows:
@@ -38,23 +49,29 @@ jobs:
         run: npm ci || npm install
 
       - name: 构建
-        run: wails build
+        run: wails build -platform windows/amd64 -clean
+
+      - name: 检查产物
+        shell: bash
+        run: |
+          ls -la build/bin/
+          test -f build/bin/${{ env.APP_NAME }}.exe || { echo "::error::Windows 产物缺失"; exit 1; }
 
       - name: 发布 Release
-        if: startsWith(github.ref, 'refs/tags/')
+        if: startsWith(github.ref, 'refs/tags/') && inputs.skip_release != true
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release create "$GITHUB_REF_NAME" --generate-notes --target "$GITHUB_SHA" 2>/dev/null || true
-          gh release upload "$GITHUB_REF_NAME" build/bin/a2amcp-tester.exe --clobber
+          gh release upload "$GITHUB_REF_NAME" build/bin/${{ env.APP_NAME }}.exe --clobber
 
       - name: 上传 CI 产物
         uses: actions/upload-artifact@v4
         with:
           name: a2amcp-tester-Windows
-          path: build/bin/
-          if-no-files-found: ignore
+          path: build/bin/${{ env.APP_NAME }}.exe
+          if-no-files-found: error
 
   release-macos:
     name: macos-latest
@@ -90,38 +107,28 @@ jobs:
 
       - name: 验证架构
         run: |
-          lipo -info build/bin/a2amcp-tester.app/Contents/MacOS/a2amcp-tester
+          lipo -info build/bin/${{ env.APP_NAME }}.app/Contents/MacOS/${{ env.APP_NAME }}
 
       - name: macOS 产物打包
         run: |
           cd build/bin
           ls -la
-          if [ ! -d "a2amcp-tester.app" ]; then
-            echo "::error::未找到 a2amcp-tester.app"
-            exit 1
-          fi
-          ditto -c -k --sequesterRsrc --keepParent a2amcp-tester.app a2amcp-tester-darwin-arm64.app.zip
+          test -d "${{ env.APP_NAME }}.app" || { echo "::error::未找到 ${{ env.APP_NAME }}.app"; exit 1; }
+          ditto -c -k --sequesterRsrc --keepParent "${{ env.APP_NAME }}.app" "${{ env.APP_NAME }}-darwin-arm64.app.zip"
           ls -la
 
-      - name: 上传 CI 产物（应急）
+      - name: 上传 CI 产物
         uses: actions/upload-artifact@v4
         with:
           name: a2amcp-tester-macOS
-          path: build/bin/a2amcp-tester-darwin-arm64.app.zip
+          path: build/bin/${{ env.APP_NAME }}-darwin-arm64.app.zip
           if-no-files-found: error
 
       - name: 上传 macOS 产物到 Release
-        if: startsWith(github.ref, 'refs/tags/')
+        if: startsWith(github.ref, 'refs/tags/') && inputs.skip_release != true
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          UPLOAD_URL=$(curl -s -H "Authorization: Bearer $GH_TOKEN" \
-            "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" \
-            | jq -r '.upload_url' | sed 's/{.*}//')
-          echo "upload_url=$UPLOAD_URL"
-          curl -s -X POST -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Content-Type: application/zip" \
-            --data-binary "@build/bin/a2amcp-tester-darwin-arm64.app.zip" \
-            -w "\nHTTP %{http_code}\n" \
-            "$UPLOAD_URL?name=a2amcp-tester-darwin-arm64.app.zip"
+          gh release upload "$GITHUB_REF_NAME" \
+            "build/bin/${{ env.APP_NAME }}-darwin-arm64.app.zip" --clobber

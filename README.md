@@ -61,13 +61,34 @@ a2amcp-tester --cli oauth https://mcp.58pic.com/mcp
 
 ### 从源码构建
 
+**一条命令出双平台产物：**
+
+```powershell
+powershell -ExecutionPolicy Bypass -File build-all.ps1
+```
+
+脚本会依次完成：`go vet` → 单元测试 → 本地编译 Windows → 推送触发 GitHub Actions 编译 macOS → 汇总两个产物到 `dist/`。
+
+常用参数：
+
+| 参数 | 作用 |
+|---|---|
+| `-SkipMac` | 只编译 Windows，不走云构建 |
+| `-SkipPush` | 不推送代码（仅本地出 Windows） |
+| `-OutDir dist` | 指定汇总目录 |
+
+**关于 macOS 交叉编译的说明**：Wails 官方不支持在 Windows 上交叉编译 macOS（需要 macOS SDK 与 Cocoa 框架，会提示 `Crosscompiling to Mac not currently supported`）。因此本项目的 macOS 产物由 GitHub Actions 的 macOS runner 原生编译，脚本只负责拉取汇总。这也是 `-platform windows/amd64,darwin/arm64` 无法一次出双平台包的原因。
+
+单独构建某个平台：
+
 ```bash
-cd a2amcp-tester
-wails build                                    # 当前平台
-wails build -platform darwin/arm64 -clean      # 指定平台
+wails build -platform windows/amd64 -clean   # Windows
+wails build -platform darwin/arm64 -clean    # macOS（需在 macOS 上执行）
 ```
 
 产物：`build/bin/a2amcp-tester`（Windows 为 `a2amcp-tester.exe`，macOS 为 `a2amcp-tester.app` 应用包）。
+
+> ⚠️ 构建前请关闭正在运行的程序，否则 Wails 无法替换 `build/bin` 下的文件。脚本会检测并提示。
 
 ### 运行
 

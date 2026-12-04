@@ -5,6 +5,8 @@ frontend/dist
 frontend/src/assets
 frontend/wailsjs
 *.exe
+*.exe~
 *.log
 config.json
 reports/
+/dist/
