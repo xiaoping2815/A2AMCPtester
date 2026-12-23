@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -145,6 +146,7 @@ type OpenAIConfig struct {
 type AppConfig struct {
 	SchemaVersion   uint32           `json:"schema_version"`
 	Profile         string           `json:"profile"`
+	ToolVersion     string           `json:"tool_version"`
 	ProtocolVersions []string        `json:"protocol_versions"`
 	MCPServers      []McpServerConfig `json:"mcp_servers"`
 	A2AAgents       []A2AAgentConfig  `json:"a2a_agents"`
@@ -152,24 +154,32 @@ type AppConfig struct {
 }
 
 func DefaultVersions() []string {
-	return []string{"2025-06-18", "2025-03-26", "2024-11-05"}
+	return []string{"2026-07-28", "2025-11-25"}
 }
 
 func ConfigPath() string {
 	if p := os.Getenv("A2AMCP_CONFIG"); p != "" {
 		return p
 	}
-	exe, _ := os.Executable()
-	dir := filepath.Dir(exe)
-	if _, err := os.Stat(filepath.Join(dir, "config.json")); err == nil {
-		return filepath.Join(dir, "config.json")
-	}
-	for i := 0; i < 4; i++ {
-		if _, err := os.Stat(filepath.Join(dir, "Cargo.toml")); err == nil {
+	// 优先：用户数据目录（Mac: ~/Library/Application Support/A2AMCP/）
+	if home, err := os.UserHomeDir(); err == nil {
+		switch runtime.GOOS {
+		case "darwin":
+			dir := filepath.Join(home, "Library", "Application Support", "A2AMCP")
+			os.MkdirAll(dir, 0755)
+			return filepath.Join(dir, "config.json")
+		case "windows":
+			dir := filepath.Join(os.Getenv("APPDATA"), "A2AMCP")
+			os.MkdirAll(dir, 0755)
+			return filepath.Join(dir, "config.json")
+		default: // linux
+			dir := filepath.Join(home, ".config", "a2amcp")
+			os.MkdirAll(dir, 0755)
 			return filepath.Join(dir, "config.json")
 		}
-		dir = filepath.Dir(dir)
 	}
+	// 兜底：exe 同目录
+	exe, _ := os.Executable()
 	return filepath.Join(filepath.Dir(exe), "config.json")
 }
 
@@ -196,7 +206,8 @@ func LoadConfig() (*AppConfig, string) {
 func defaultConfig() *AppConfig {
 	return &AppConfig{
 		SchemaVersion:   SchemaVersion,
-		Profile:         "dev",
+		Profile:         "stable",
+		ToolVersion:     currentVersion,
 		ProtocolVersions: DefaultVersions(),
 	}
 }
@@ -206,7 +217,10 @@ func (c *AppConfig) migrate() {
 		c.SchemaVersion = SchemaVersion
 	}
 	if c.Profile == "" {
-		c.Profile = "dev"
+		c.Profile = "stable"
+	}
+	if c.ToolVersion == "" {
+		c.ToolVersion = currentVersion
 	}
 	if len(c.ProtocolVersions) == 0 {
 		c.ProtocolVersions = DefaultVersions()

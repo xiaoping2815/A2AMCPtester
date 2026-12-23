@@ -64,7 +64,7 @@ export default function App() {
       <Layout style={{ height: '100vh' }}>
         <Header style={{ display: 'flex', alignItems: 'center', background: '#fff', borderBottom: '1px solid #e2e6ed', padding: '0 16px', height: 56, lineHeight: '56px', gap: 12 }}>
           <Title level={4} style={{ margin: 0, whiteSpace: 'nowrap', flexShrink: 0 }} title={configPath}>A2A / MCP 协议测试工具</Title>
-          <Tag color="success" style={{ flexShrink: 0, margin: 0 }}>{config.profile || 'dev'}</Tag>
+          <Tag color="success" style={{ flexShrink: 0, margin: 0 }}>{config.profile || 'stable'}</Tag>
         </Header>
         <Content style={{ padding: 16, overflow: 'auto', background: '#f8f9fb' }}>
           <div style={{ display: 'block', marginBottom: 8 }}>

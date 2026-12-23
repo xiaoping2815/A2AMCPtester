@@ -1,7 +1,8 @@
 {
   "schema_version": 2,
-  "profile": "dev",
-  "protocol_versions": ["2025-06-18", "2025-03-26", "2024-11-05"],
+  "profile": "stable",
+  "tool_version": "0.12.0",
+  "protocol_versions": ["2026-07-28", "2025-11-25"],
   "mcp_servers": [
     {
       "id": "mcp-demo",

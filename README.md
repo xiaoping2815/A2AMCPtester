@@ -15,7 +15,7 @@
 | A2A 测试 | Agent Card 发现、`message/send`、`message/stream`（含状态序列） |
 | **连接器校验** | **支持 WorkBuddy / TeleAgent(TA) 两套规范**，上传 Connector zip 离线校验：包结构、元信息、MCP/CLI 配置、凭证表单、Skill 文档、安全扫描、版本兼容性 |
 | 凭据 | Bearer（支持 `env:变量名` 引用）、OAuth 授权（凭据持久化到配置） |
-| 环境 | `profile`（dev/pre/prod）常驻显示，生产环境执行需二次确认 |
+| 环境 | `profile`（默认 `stable`，可设 dev/pre/prod）常驻显示，生产环境执行需二次确认 |
 | 报告 | 单文件 HTML（亮色 CSS，KPI + 汇总 + 明细） |
 | 内置服务 | 可选 Bearer 鉴权、可配监听地址、并发上限、端口自动回退 |
 
@@ -164,13 +164,20 @@ GUI 顶部「检查更新」会查 GitHub 最新 Release：
 
 ## 配置
 
-默认读取程序同级目录下的 `config.json`，可用环境变量 `A2AMCP_CONFIG` 指定其它路径。
+默认读取用户数据目录下的 `config.json`，可用环境变量 `A2AMCP_CONFIG` 指定其它路径：
+
+| 平台 | 默认配置路径 |
+|---|---|
+| Windows | `%APPDATA%\A2AMCP\config.json` |
+| macOS | `~/Library/Application Support/A2AMCP/config.json` |
+| Linux | `~/.config/a2amcp/config.json` |
 
 ```json
 {
   "schema_version": 2,
-  "profile": "dev",
-  "protocol_versions": ["2025-06-18", "2025-03-26", "2024-11-05"],
+  "profile": "stable",
+  "tool_version": "0.12.0",
+  "protocol_versions": ["2026-07-28", "2025-11-25"],
   "mcp_servers": [
     {
       "id": "mcp-1",
@@ -243,6 +250,7 @@ GUI 顶部「检查更新」会查 GitHub 最新 Release：
 |---|---|
 | [doc/design.md](doc/design.md) | 设计讨论稿：架构、功能地图、界面结构、模块职责、打包与自动更新流程、技术选型取舍 |
 | [doc/devlog.md](doc/devlog.md) | 开发日志：逐项状态记录（历史权威文档） |
+| [doc/lessons-learned.md](doc/lessons-learned.md) | 开发经验沉淀：工具链、跨平台配置、协议版本与 OAuth 踩坑记录 |
 
 ## 许可证
 
