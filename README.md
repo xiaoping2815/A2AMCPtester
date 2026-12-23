@@ -17,7 +17,7 @@
 | **连接器校验** | **支持 WorkBuddy / TeleAgent(TA) 两套规范**，上传 Connector zip 离线校验：包结构、元信息、MCP/CLI 配置、凭证表单、Skill 文档、安全扫描、版本兼容性 |
 | 凭据 | Bearer（支持 `env:变量名` 引用）、OAuth 授权（凭据持久化到配置） |
 | 环境 | `profile`（默认 `stable`，可设 dev/pre/prod）常驻显示，生产环境执行需二次确认 |
-| 报告 | 单文件 HTML（亮色 CSS，KPI + 汇总 + 明细） |
+| 报告 | 单文件 HTML（亮色 CSS，KPI + 汇总 + 明细）；CLI 另支持 CSV（UTF-8 BOM）、JUnit XML（CI）、JSON 结构化导出 |
 | 内置服务 | 可选 Bearer 鉴权、可配监听地址、并发上限、端口自动回退 |
 
 ## 连接器（Connector）包校验
@@ -177,7 +177,7 @@ GUI 顶部「检查更新」会查 GitHub 最新 Release：
 {
   "schema_version": 2,
   "profile": "stable",
-  "tool_version": "0.15.0",
+  "tool_version": "0.16.0",
   "protocol_versions": ["2026-07-28", "2025-11-25"],
   "mcp_servers": [
     {
@@ -241,8 +241,7 @@ GUI 顶部「检查更新」会查 GitHub 最新 Release：
 | `--cli chat <base_url> <model> <api_key> <a2a_url> <prompt>` | 大模型生成回答并转发给 A2A Agent，打印两段回复与耗时/token |
 | `--cli oauth <url>` | 执行 OAuth 授权（发现→DCR→PKCE→换 token），可加 `--save` 写入配置 |
 | `--cli connector <zip>` | 校验 Connector 交付包，`--spec workbuddy\|ta` 指定规范（默认 workbuddy） |
-| `--cli all` | 批量测试并导出 HTML 报告 |
-| `--cli report` | 批量测试并导出 HTML 报告 |
+| `--cli all\|report [--format html\|csv\|json\|junit] [--out path] [--title text]` | 批量测试并导出报告；默认 HTML，可选 CSV/JUnit XML/JSON 与自定义输出路径 |
 | `--cli serve [--bind addr] [--port n] [--token t]` | 以 MCP Server 形式常驻（默认 `127.0.0.1:7801`） |
 
 ## 作为 MCP Server 被调用
@@ -276,6 +275,7 @@ GUI 顶部「检查更新」会查 GitHub 最新 Release：
 | `conversation.go` | **对话会话持久化（reports/conversations/）、多会话列表/读取/重命名/删除、双向多轮上下文还原** |
 | `server.go` | 内置 MCP Server（net/http / 鉴权 / 限流 / 端口回退） |
 | `report.go` | HTML 报告渲染 / history |
+| `report_export.go` | **CSV / JUnit XML / JSON 报告导出与 `--cli report --format` 参数处理** |
 | `cli.go` | CLI 模式 |
 | `cli_extra.go` | **CLI 扩展：mcp/a2a 可选 Token、tool、task/tasks、history、openai --stream** |
 | `zz_regression_test.go` / `oauth_test.go` / `connector_test.go` / `connector_ta_test.go` / `*_fix_test.go` / `openai_test.go` | 回归测试（配置、服务、OAuth 全链路、两套 Connector 规范、MCP/A2A 协议、安全与更新、OpenAI→A2A 对话） |

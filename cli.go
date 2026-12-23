@@ -44,7 +44,7 @@ func runCLI(args []string) {
 		}
 		os.Exit(runCLIChat(args[1], args[2], args[3], args[4], strings.Join(args[5:], " ")))
 	case "all", "report":
-		runCLIBatch()
+		os.Exit(runCLIBatchExtra(args[0], args[1:]))
 	case "serve":
 		runCLIServe(args[1:])
 	case "oauth":
@@ -370,8 +370,8 @@ CLI:
                [--save <path>]   授权成功后写入配置（默认配置文件，- 同默认）
   --cli connector <zip>          校验 Connector 交付包
                [--spec workbuddy|ta]  指定规范，默认 workbuddy
-  --cli all                      批量测试并导出报告（有失败项时退出码非0）
-  --cli report                   批量测试并导出报告（有失败项时退出码非0）
+  --cli all|report [--format html|csv|json|junit] [--out path] [--title text]
+                                 批量测试并导出报告（有失败项时退出码非0）
   --cli serve [--bind addr] [--port n] [--token t]  常驻 MCP Server（默认仅本机）
 `, currentVersion)
 }
