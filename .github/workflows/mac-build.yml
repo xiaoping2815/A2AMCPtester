@@ -1,0 +1,73 @@
+name: Build macOS App
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要上传的 Release 标签（例如 v0.17.0）'
+        required: true
+        default: 'v0.17.0'
+      runner:
+        description: 'macOS runner 标签'
+        type: choice
+        default: 'macos-15'
+        options:
+          - macos-15
+          - macos-14
+          - macos-latest
+
+permissions:
+  contents: write
+
+env:
+  APP_NAME: a2amcp-tester
+
+jobs:
+  build-macos:
+    name: macos-app-${{ inputs.runner }}
+    runs-on: ${{ inputs.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+
+      - name: 安装 Wails CLI
+        run: |
+          go install github.com/wailsapp/wails/v2/cmd/wails@latest
+          echo "$HOME/go/bin" >> $GITHUB_PATH
+
+      - name: 安装前端依赖
+        working-directory: frontend
+        run: npm ci || npm install
+
+      - name: 构建 macOS arm64 App
+        run: wails build -platform darwin/arm64 -clean
+
+      - name: 验证架构与打包
+        run: |
+          BIN="build/bin/${{ env.APP_NAME }}.app/Contents/MacOS/${{ env.APP_NAME }}"
+          test -f "$BIN" || { echo "::error::未找到 App 二进制"; exit 1; }
+          lipo -info "$BIN"
+          cd build/bin
+          test -d "${{ env.APP_NAME }}.app" || { echo "::error::未找到 ${{ env.APP_NAME }}.app"; exit 1; }
+          ditto -c -k --sequesterRsrc --keepParent "${{ env.APP_NAME }}.app" "${{ env.APP_NAME }}-darwin-arm64.app.zip"
+          ls -la
+
+      - name: 上传 CI 产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: a2amcp-tester-macOS-${{ inputs.runner }}
+          path: build/bin/${{ env.APP_NAME }}-darwin-arm64.app.zip
+          if-no-files-found: error
+
+      - name: 上传 macOS App 到 Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          test -n "$TAG" || { echo "::error::缺少 Release 标签"; exit 1; }
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --generate-notes --target "$GITHUB_SHA"
+          gh release upload "$TAG" "build/bin/${{ env.APP_NAME }}-darwin-arm64.app.zip" --clobber
