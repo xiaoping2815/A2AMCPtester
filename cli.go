@@ -360,7 +360,8 @@ CLI:
   --cli task    <a2a_url> <task_id> [--token T] [--cancel] [--json]  查询/取消 A2A 任务
   --cli tasks   <a2a_url> [--token T] [--context ID] [--page-size N] [--page-token P] [--json]
                                  列出 A2A 任务
-  --cli history [--limit N] [--json]  查看测试历史（默认最近20条）
+  --cli history [--limit N] [--json] [--kind MCP|A2A|OpenAI] [--failed] [--search TEXT] [--clear]
+                                 查看/筛选/清空测试历史（默认最近20条）
   --cli openai  <base_url> <model> <api_key> [--stream] [--prompt TEXT]
                                  调用 OpenAI 兼容 /chat/completions
   --cli chat    <base_url> <model> <api_key> <a2a_url> <prompt>

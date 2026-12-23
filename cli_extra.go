@@ -257,9 +257,10 @@ func runCLITool(args []string) int {
 	return 0
 }
 
-// runCLIHistory 实现 --cli history [--limit N] [--json]。
+// runCLIHistory 实现 --cli history [--limit N] [--json] [--kind K] [--failed] [--search TEXT] [--clear]。
 func runCLIHistory(args []string) int {
-	limit, jsonOut := 20, false
+	limit, jsonOut, failedOnly, clear := 20, false, false, false
+	kind, search := "", ""
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--limit":
@@ -276,12 +277,57 @@ func runCLIHistory(args []string) int {
 			i++
 		case "--json":
 			jsonOut = true
+		case "--failed":
+			failedOnly = true
+		case "--clear":
+			clear = true
+		case "--kind":
+			if i+1 >= len(args) {
+				fmt.Fprintln(os.Stderr, "--kind 缺少值")
+				return 2
+			}
+			kind = strings.ToUpper(strings.TrimSpace(args[i+1]))
+			i++
+		case "--search":
+			if i+1 >= len(args) {
+				fmt.Fprintln(os.Stderr, "--search 缺少值")
+				return 2
+			}
+			search = strings.ToLower(strings.TrimSpace(args[i+1]))
+			i++
 		default:
 			fmt.Fprintf(os.Stderr, "未知参数: %s\n", args[i])
 			return 2
 		}
 	}
-	rows := ReadHistory(limit)
+	if clear {
+		if err := os.Remove(HistoryPath()); err != nil && !os.IsNotExist(err) {
+			fmt.Fprintf(os.Stderr, "清空历史失败: %v\n", err)
+			return 1
+		}
+		fmt.Println("测试历史已清空")
+		return 0
+	}
+	rows := ReadHistory(100000)
+	if failedOnly || kind != "" || search != "" {
+		filtered := make([]HistoryRow, 0, len(rows))
+		for _, r := range rows {
+			if failedOnly && r.Connected {
+				continue
+			}
+			if kind != "" && strings.ToUpper(r.Kind) != kind {
+				continue
+			}
+			if search != "" && !strings.Contains(strings.ToLower(r.Name+" "+r.URL+" "+r.Profile), search) {
+				continue
+			}
+			filtered = append(filtered, r)
+		}
+		rows = filtered
+	}
+	if len(rows) > limit {
+		rows = rows[len(rows)-limit:]
+	}
 	if rows == nil {
 		rows = []HistoryRow{}
 	}

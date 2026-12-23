@@ -180,3 +180,39 @@ func TestCLIExtraArgumentValidationAndHistory(t *testing.T) {
 		t.Fatalf("history not written: %+v", rows)
 	}
 }
+
+func TestHistoryFiltersAndClear(t *testing.T) {
+	setupTempConfig(t, nil)
+	entries := []ReportEntry{
+		{Kind: "MCP", Name: "alpha tool", URL: "http://alpha", Connected: true, LatencyMs: 1},
+		{Kind: "A2A", Name: "broken agent", URL: "http://beta", Connected: false, LatencyMs: 2},
+		{Kind: "OpenAI", Name: "chat model", URL: "http://gamma", Connected: true, LatencyMs: 3},
+	}
+	if err := AppendHistory("stable", entries); err != nil {
+		t.Fatal(err)
+	}
+	if code := runCLIHistory([]string{"--limit", "10", "--kind", "a2a", "--json"}); code != 0 {
+		t.Fatalf("kind filter code=%d", code)
+	}
+	if code := runCLIHistory([]string{"--failed", "--json"}); code != 0 {
+		t.Fatalf("failed filter code=%d", code)
+	}
+	if code := runCLIHistory([]string{"--search", "GAMMA", "--json"}); code != 0 {
+		t.Fatalf("search filter code=%d", code)
+	}
+	if code := runCLIHistory([]string{"--kind"}); code != 2 {
+		t.Fatalf("missing kind value code=%d", code)
+	}
+	if code := runCLIHistory([]string{"--search"}); code != 2 {
+		t.Fatalf("missing search value code=%d", code)
+	}
+	if code := runCLIHistory([]string{"--clear"}); code != 0 {
+		t.Fatalf("clear code=%d", code)
+	}
+	if rows := ReadHistory(10); len(rows) != 0 {
+		t.Fatalf("history not cleared: %+v", rows)
+	}
+	if code := runCLIHistory([]string{"--clear"}); code != 0 {
+		t.Fatalf("clear missing file code=%d", code)
+	}
+}
