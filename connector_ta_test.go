@@ -172,6 +172,9 @@ func TestTAUnknownFieldRejected(t *testing.T) {
 	if !hasRule(rep, "META-13") {
 		t.Error("私有字段应被检出 META-13")
 	}
+	if rep.OK {
+		t.Error("TA 未知私有字段应升为阻断错误，OK 必须为 false")
+	}
 }
 
 // TA 规范：skill-only 类型
@@ -299,10 +302,10 @@ func TestTATokenPlaceholderMismatch(t *testing.T) {
   "description_cn": "服务连接器", "source": "svc", "type": "mcp", "auth_mode": "token",
   "examples_cn": ["a"], "examples": ["a"]
 }`,
-		"svc/mcp.json": `{"mcpServers":{"svc":{"type":"streamableHttp","url":"https://api.example.com/mcp","headers":{"Authorization":"Bearer ${NOT_DEFINED}"}}}}`,
+		"svc/mcp.json":          `{"mcpServers":{"svc":{"type":"streamableHttp","url":"https://api.example.com/mcp","headers":{"Authorization":"Bearer ${NOT_DEFINED}"}}}}`,
 		"svc/token-schema.json": `{"title":"配置","description":"说明","fields":[{"key":"OTHER_KEY","label":"Token","type":"password","required":true}]}`,
-		"svc/icon.svg": validIconSVGTA,
-		"svc/skills/SKILL.md": "---\nname: svc\ndescription: test\n---\n\n# Svc\n\n这是一个测试用的技能文档，正文内容足够长以便通过内容检查，包含工具说明与使用方式。",
+		"svc/icon.svg":          validIconSVGTA,
+		"svc/skills/SKILL.md":   "---\nname: svc\ndescription: test\n---\n\n# Svc\n\n这是一个测试用的技能文档，正文内容足够长以便通过内容检查，包含工具说明与使用方式。",
 	}
 	rep := ValidateConnectorZipWithSpec(buildZip(t, pkg), SpecTA)
 	if !hasRule(rep, "TOK-07") {
@@ -317,8 +320,8 @@ func TestTAAllFieldsEmpty(t *testing.T) {
   "name": "", "name_cn": "", "description": "", "description_cn": "",
   "source": "", "type": "mcp", "version": "", "examples_cn": [], "examples": []
 }`,
-		"mysvc/mcp.json": `{"mcpServers":{"svc":{"type":"streamableHttp","url":""}}}`,
-		"mysvc/icon.svg": validIconSVGTA,
+		"mysvc/mcp.json":        `{"mcpServers":{"svc":{"type":"streamableHttp","url":""}}}`,
+		"mysvc/icon.svg":        validIconSVGTA,
 		"mysvc/skills/SKILL.md": "---\nname: s\ndescription:\n---\n\n# S\n",
 	}
 	rep := ValidateConnectorZipWithSpec(buildZip(t, pkg), SpecTA)

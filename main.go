@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -25,6 +26,7 @@ type App struct {
 	ctx       context.Context
 	mu        sync.Mutex
 	config    *AppConfig
+	configErr string
 	results   map[string]string
 	entries   map[string]ReportEntry
 	running   string
@@ -33,26 +35,39 @@ type App struct {
 	prodArmed string
 
 	// OAuth 授权进行中的状态，供前端轮询展示
-	oauthPending   bool
-	oauthAuthURL   string
-	oauthRedirect  string
-	oauthProgress  string
+	oauthPending  bool
+	oauthAuthURL  string
+	oauthRedirect string
+	oauthProgress string
+	oauthCancel   context.CancelFunc
+	oauthGen      uint64
+	oauthTargetID string
 
 	// 最近一次 Connector 包校验结果
 	lastConnector *ConnectorReport
 }
 
 func NewApp() *App {
-	cfg, _ := LoadConfig()
+	cfg, cfgErr := LoadConfig()
 	return &App{
-		config:  cfg,
-		results: make(map[string]string),
-		entries: make(map[string]ReportEntry),
+		config:    cfg,
+		configErr: cfgErr,
+		results:   make(map[string]string),
+		entries:   make(map[string]ReportEntry),
 	}
 }
 
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
+	CleanupOldBinary()
+}
+
+func (a *App) jsonRoundTrip(in, out interface{}) bool {
+	data, err := json.Marshal(in)
+	if err != nil {
+		return false
+	}
+	return json.Unmarshal(data, out) == nil
 }
 
 // ─── 配置 ─────────────────────────────────────────────────────────────────
@@ -60,20 +75,54 @@ func (a *App) startup(ctx context.Context) {
 func (a *App) GetConfig() AppConfig {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return *a.config
+	// 返回深拷贝，避免 Wails 序列化期间与 OAuth 刷新/配置修改共享指针。
+	// 配置加载失败时返回空配置外壳，由前端通过 GetConfigError 展示错误并阻止保存。
+	if a.config == nil {
+		return AppConfig{}
+	}
+	var out AppConfig
+	if !a.jsonRoundTrip(a.config, &out) {
+		return AppConfig{}
+	}
+	return out
 }
 
 func (a *App) SaveConfig(cfg AppConfig) string {
 	a.mu.Lock()
-	a.config = &cfg
-	a.mu.Unlock()
-	if err := cfg.Save(); err != nil {
+	defer a.mu.Unlock()
+	if a.configErr != "" {
+		return "配置加载失败，为避免覆盖原文件，请先修复或备份配置后重启"
+	}
+	// 前端可能持有旧的配置快照。MCP/A2A 目标（及 OAuth 凭据）只由后端专用方法修改，
+	// 这里保留后端的当前列表，只接受 OpenAI 配置和其他标量设置，防止旧快照抹掉刚刷新的 token。
+	current := a.config
+	next := cfg
+	next.MCPServers = current.MCPServers
+	next.A2AAgents = current.A2AAgents
+	next.migrate()
+	// ID 为空的新增 OpenAI 配置在会话内立即获得唯一 ID。
+	seen := map[string]bool{}
+	for i := range next.OpenAICfgs {
+		id := next.OpenAICfgs[i].ID
+		if id == "" || seen[id] {
+			id = NewID("ai")
+			next.OpenAICfgs[i].ID = id
+		}
+		seen[id] = true
+	}
+	if err := next.Save(); err != nil {
 		return err.Error()
 	}
+	a.config = &next
 	return ""
 }
 
 func (a *App) GetConfigPath() string { return ConfigPath() }
+func (a *App) GetConfigError() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.configErr
+}
 func (a *App) GetProfile() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -89,28 +138,37 @@ func (a *App) IsProd() bool {
 
 func (a *App) TestMCP(idx int) string {
 	a.mu.Lock()
+	if a.configErr != "" {
+		a.mu.Unlock()
+		return "配置加载失败：" + a.configErr
+	}
+	if idx < 0 || idx >= len(a.config.MCPServers) {
+		a.mu.Unlock()
+		return "目标不存在"
+	}
 	if a.running != "" {
 		a.mu.Unlock()
 		return "已有任务在跑"
 	}
-	cfg := *a.config
-	a.running = fmt.Sprintf("MCP %s", cfg.MCPServers[idx].Name)
-	a.mu.Unlock()
-
-	if cfg.IsProd() && a.prodArmed != fmt.Sprintf("mcp-%d", idx) {
-		a.mu.Lock()
-		a.running = ""
-		a.prodArmed = fmt.Sprintf("mcp-%d", idx)
+	target := a.config.MCPServers[idx]
+	versions := append([]string(nil), a.config.ProtocolVersions...)
+	prod := a.config.IsProd()
+	confirmKey := fmt.Sprintf("mcp-%d-%s-%s", idx, target.ID, target.URL)
+	if prod && a.prodArmed != confirmKey {
+		// 每次生产环境测试都必须先点击一次确认，第二次点击立即消费确认状态。
+		a.prodArmed = confirmKey
 		a.mu.Unlock()
 		return "⚠️ 当前为生产环境，再点一次确认"
 	}
+	a.prodArmed = ""
+	a.running = fmt.Sprintf("MCP %s", target.Name)
+	a.mu.Unlock()
 
-	s := cfg.MCPServers[idx]
-	r := TestMCP(s.URL, s.Auth.BearerHeader(), s.ProtocolVersion, cfg.ProtocolVersions)
+	r := TestMCP(target.URL, target.Auth.BearerHeader(), target.ProtocolVersion, versions)
 
 	a.mu.Lock()
-	a.results[s.ID] = r.FormatReport()
-	a.entries[s.ID] = MCPReportEntry(s.Name, s.URL, &r)
+	a.results[target.ID] = r.FormatReport()
+	a.entries[target.ID] = MCPReportEntry(target.Name, target.URL, &r)
 	a.running = ""
 	a.mu.Unlock()
 	return ""
@@ -118,23 +176,29 @@ func (a *App) TestMCP(idx int) string {
 
 func (a *App) TestA2A(idx int) string {
 	a.mu.Lock()
+	if a.configErr != "" {
+		a.mu.Unlock()
+		return "配置加载失败：" + a.configErr
+	}
+	if idx < 0 || idx >= len(a.config.A2AAgents) {
+		a.mu.Unlock()
+		return "目标不存在"
+	}
 	if a.running != "" {
 		a.mu.Unlock()
 		return "已有任务在跑"
 	}
-	cfg := *a.config
-	a.running = fmt.Sprintf("A2A %s", cfg.A2AAgents[idx].Name)
-	a.mu.Unlock()
-
-	if cfg.IsProd() && a.prodArmed != fmt.Sprintf("a2a-%d", idx) {
-		a.mu.Lock()
-		a.running = ""
-		a.prodArmed = fmt.Sprintf("a2a-%d", idx)
+	ag := a.config.A2AAgents[idx]
+	prod := a.config.IsProd()
+	confirmKey := fmt.Sprintf("a2a-%d-%s-%s", idx, ag.ID, ag.URL)
+	if prod && a.prodArmed != confirmKey {
+		a.prodArmed = confirmKey
 		a.mu.Unlock()
 		return "⚠️ 当前为生产环境，再点一次确认"
 	}
-
-	ag := cfg.A2AAgents[idx]
+	a.prodArmed = ""
+	a.running = fmt.Sprintf("A2A %s", ag.Name)
+	a.mu.Unlock()
 	r := TestA2A(ag.URL, ag.Auth.BearerHeader())
 
 	a.mu.Lock()
@@ -147,10 +211,25 @@ func (a *App) TestA2A(idx int) string {
 
 func (a *App) CallTool(idx int, tool, argsJSON string) string {
 	a.mu.Lock()
-	cfg := *a.config
+	if a.configErr != "" {
+		a.mu.Unlock()
+		return "配置加载失败：" + a.configErr
+	}
+	if idx < 0 || idx >= len(a.config.MCPServers) {
+		a.mu.Unlock()
+		return "目标不存在"
+	}
+	s := a.config.MCPServers[idx]
+	prod := a.config.IsProd()
+	confirmKey := fmt.Sprintf("call-%d-%s-%s-%s", idx, s.ID, s.URL, tool)
+	if prod && a.prodArmed != confirmKey {
+		a.prodArmed = confirmKey
+		a.mu.Unlock()
+		return "⚠️ 当前为生产环境，再点一次确认后才执行工具调用"
+	}
+	a.prodArmed = ""
 	a.mu.Unlock()
 
-	s := cfg.MCPServers[idx]
 	var args map[string]interface{}
 	if strings.TrimSpace(argsJSON) != "" {
 		if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
@@ -245,6 +324,10 @@ func (a *App) OAuthProbe(urlStr string) string {
 // 立即返回，前端通过 GetOAuthPending 轮询授权链接，通过 GetOAuthStatus 查看结果。
 func (a *App) StartOAuthAsync(idx int, timeoutSec int) string {
 	a.mu.Lock()
+	if a.configErr != "" {
+		a.mu.Unlock()
+		return "配置加载失败：" + a.configErr
+	}
 	if idx < 0 || idx >= len(a.config.MCPServers) {
 		a.mu.Unlock()
 		return "目标不存在"
@@ -253,7 +336,13 @@ func (a *App) StartOAuthAsync(idx int, timeoutSec int) string {
 		a.mu.Unlock()
 		return "已有授权流程在进行中，请稍候"
 	}
-	target := a.config.MCPServers[idx]
+	targetID := a.config.MCPServers[idx].ID
+	targetURL := a.config.MCPServers[idx].URL
+	ctx, cancel := context.WithCancel(context.Background())
+	a.oauthGen++
+	gen := a.oauthGen
+	a.oauthCancel = cancel
+	a.oauthTargetID = targetID
 	a.oauthPending = true
 	a.oauthAuthURL = ""
 	a.oauthRedirect = ""
@@ -265,29 +354,40 @@ func (a *App) StartOAuthAsync(idx int, timeoutSec int) string {
 	}
 
 	go func() {
+		defer cancel()
 		setProgress := func(s string) {
 			a.mu.Lock()
-			a.oauthProgress = s
+			if a.oauthGen == gen {
+				a.oauthProgress = s
+			}
 			a.mu.Unlock()
 		}
 
-		flow, err := RunOAuthFlow(target.URL, time.Duration(timeoutSec)*time.Second, true,
+		flow, err := RunOAuthFlowContext(ctx, targetURL, time.Duration(timeoutSec)*time.Second, false,
 			func(authURL, redirectURI string) {
 				a.mu.Lock()
-				a.oauthAuthURL = authURL
-				a.oauthRedirect = redirectURI
-				a.oauthProgress = "⑤ 等待你在浏览器完成登录授权…"
+				if a.oauthGen == gen {
+					a.oauthAuthURL = authURL
+					a.oauthRedirect = redirectURI
+					a.oauthProgress = "⑤ 等待你在浏览器完成登录授权…"
+				}
 				a.mu.Unlock()
-				// 自动打开浏览器
-				if e := OpenBrowser(authURL); e != nil {
-					setProgress("⑤ 请手动打开下方链接完成登录授权…")
+				// 自动打开浏览器（RunOAuthFlowContext 内部不再重复打开）
+				if ctx.Err() == nil {
+					if e := OpenBrowser(authURL); e != nil {
+						setProgress("⑤ 请手动打开下方链接完成登录授权…")
+					}
 				}
 			})
-		_ = setProgress
 
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if a.oauthGen != gen {
+			return // 已被取消或被新流程取代，不得改回状态
+		}
+		a.oauthPending = false
+		a.oauthCancel = nil
 		if err != nil || flow == nil || flow.State == nil {
-			a.mu.Lock()
-			a.oauthPending = false
 			msg := "授权失败"
 			if err != nil {
 				msg = err.Error()
@@ -296,24 +396,32 @@ func (a *App) StartOAuthAsync(idx int, timeoutSec int) string {
 				msg += "\n\n" + strings.Join(flow.Log, "\n")
 			}
 			a.oauthProgress = "❌ " + msg
-			a.mu.Unlock()
 			return
 		}
 
-		// 写回配置
-		a.mu.Lock()
-		a.config.MCPServers[idx].Auth.Type = "oauth"
-		a.config.MCPServers[idx].Auth.OAuth = flow.State
-		a.config.MCPServers[idx].Auth.AccessToken = flow.State.AccessToken
-		a.config.MCPServers[idx].Auth.RefreshToken = flow.State.RefreshToken
+		// 按稳定 ID 回查目标：等待授权期间可能删除或重排了其他条目。
+		targetIdx := -1
+		for i := range a.config.MCPServers {
+			if a.config.MCPServers[i].ID == targetID {
+				targetIdx = i
+				break
+			}
+		}
+		if targetIdx < 0 {
+			a.oauthProgress = "❌ 授权成功，但目标已被删除，凭据未保存"
+			return
+		}
+		au := &a.config.MCPServers[targetIdx].Auth
+		au.Type = "oauth"
+		au.OAuth = flow.State
+		au.AccessToken = flow.State.AccessToken
+		au.RefreshToken = flow.State.RefreshToken
 		saveErr := a.config.Save()
-		a.oauthPending = false
 		if saveErr != nil {
 			a.oauthProgress = "✅ 授权成功（但配置保存失败: " + saveErr.Error() + "）"
 		} else {
 			a.oauthProgress = "✅ 授权成功，凭据已保存"
 		}
-		a.mu.Unlock()
 	}()
 
 	return "授权流程已启动"
@@ -337,6 +445,13 @@ func (a *App) GetOAuthPending() string {
 func (a *App) ClearOAuthPending() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.oauthCancel != nil {
+		a.oauthCancel()
+		a.oauthCancel = nil
+	}
+	// 让旧 goroutine 的回调/写回全部失效。
+	a.oauthGen++
+	a.oauthTargetID = ""
 	a.oauthAuthURL = ""
 	a.oauthRedirect = ""
 	a.oauthProgress = ""
@@ -346,11 +461,16 @@ func (a *App) ClearOAuthPending() {
 // StartOAuth 同步版（保留给 CLI 与兼容调用）：阻塞直到授权完成
 func (a *App) StartOAuth(idx int, timeoutSec int) string {
 	a.mu.Lock()
+	if a.configErr != "" {
+		a.mu.Unlock()
+		return "配置加载失败：" + a.configErr
+	}
 	if idx < 0 || idx >= len(a.config.MCPServers) {
 		a.mu.Unlock()
 		return "目标不存在"
 	}
-	target := a.config.MCPServers[idx]
+	targetID := a.config.MCPServers[idx].ID
+	targetURL := a.config.MCPServers[idx].URL
 	a.mu.Unlock()
 
 	if timeoutSec <= 0 {
@@ -358,7 +478,7 @@ func (a *App) StartOAuth(idx int, timeoutSec int) string {
 	}
 
 	var authURL string
-	flow, err := RunOAuthFlow(target.URL, time.Duration(timeoutSec)*time.Second, true,
+	flow, err := RunOAuthFlowContext(context.Background(), targetURL, time.Duration(timeoutSec)*time.Second, true,
 		func(u, redirect string) {
 			authURL = u
 		})
@@ -372,12 +492,22 @@ func (a *App) StartOAuth(idx int, timeoutSec int) string {
 
 	// 回写配置
 	a.mu.Lock()
-	a.config.MCPServers[idx].Auth.Type = "oauth"
-	a.config.MCPServers[idx].Auth.OAuth = flow.State
-	a.config.MCPServers[idx].Auth.AccessToken = flow.State.AccessToken
-	a.config.MCPServers[idx].Auth.RefreshToken = flow.State.RefreshToken
-	a.mu.Unlock()
-
+	defer a.mu.Unlock()
+	targetIdx := -1
+	for i := range a.config.MCPServers {
+		if a.config.MCPServers[i].ID == targetID {
+			targetIdx = i
+			break
+		}
+	}
+	if targetIdx < 0 {
+		return "授权成功，但目标已被删除，凭据未保存"
+	}
+	au := &a.config.MCPServers[targetIdx].Auth
+	au.Type = "oauth"
+	au.OAuth = flow.State
+	au.AccessToken = flow.State.AccessToken
+	au.RefreshToken = flow.State.RefreshToken
 	if err := a.config.Save(); err != nil {
 		return "授权成功但保存失败: " + err.Error()
 	}
@@ -389,11 +519,25 @@ func (a *App) StartOAuth(idx int, timeoutSec int) string {
 	for _, l := range flow.Log {
 		b.WriteString(l + "\n")
 	}
-	if flow.State.ExpiresAt > 0 {
-		left := flow.State.ExpiresAt - time.Now().Unix()
+	populated := a.populatedOAuth(flow.State)
+	if populated.ExpiresAt > 0 {
+		left := populated.ExpiresAt - time.Now().Unix()
 		b.WriteString(fmt.Sprintf("\nToken 有效期剩余约 %d 秒，到期前会自动刷新", left))
 	}
 	return b.String()
+}
+
+// populatedOAuth 返回加锁后的 OAuthState 快照（不共享内部指针）。
+func (a *App) populatedOAuth(st *OAuthState) *OAuthState {
+	if st == nil {
+		return nil
+	}
+	var snap OAuthState
+	if data, err := json.Marshal(st); err == nil {
+		_ = json.Unmarshal(data, &snap)
+		return &snap
+	}
+	return nil
 }
 
 // GetOAuthStatus 返回某目标的 OAuth 状态
@@ -407,8 +551,8 @@ func (a *App) GetOAuthStatus(idx int) string {
 	if au.Type != "oauth" || au.OAuth == nil {
 		return "未授权"
 	}
-	st := au.OAuth
-	if st.AccessToken == "" {
+	st := a.populatedOAuth(au.OAuth)
+	if st == nil || st.AccessToken == "" {
 		return "未授权"
 	}
 	if st.ExpiresAt > 0 {
@@ -421,38 +565,53 @@ func (a *App) GetOAuthStatus(idx int) string {
 		}
 		return fmt.Sprintf("已授权，剩余 %d 分钟", left/60)
 	}
-	return "已授权"
+	return "已授权（有效期未知）"
 }
 
 // RefreshOAuth 手动刷新 token
 func (a *App) RefreshOAuth(idx int) string {
 	a.mu.Lock()
+	if a.configErr != "" {
+		a.mu.Unlock()
+		return "配置加载失败：" + a.configErr
+	}
 	if idx < 0 || idx >= len(a.config.MCPServers) {
 		a.mu.Unlock()
 		return "目标不存在"
 	}
-	au := &a.config.MCPServers[idx].Auth
-	if au.OAuth == nil || au.OAuth.RefreshToken == "" {
+	targetID := a.config.MCPServers[idx].ID
+	st := a.config.MCPServers[idx].Auth.OAuth
+	if st == nil || a.populatedOAuth(st).RefreshToken == "" {
 		a.mu.Unlock()
 		return "该目标没有 refresh_token，需重新授权"
 	}
-	st := au.OAuth
 	a.mu.Unlock()
 
-	tr, err := RefreshAccessToken(st.TokenEndpoint, st.ClientID, st.ClientSecret, st.RefreshToken, st.ResourceServer)
+	_, err := st.ForceRefresh()
 	if err != nil {
 		return "刷新失败: " + err.Error()
 	}
 
 	a.mu.Lock()
-	st.AccessToken = tr.AccessToken
-	if tr.RefreshToken != "" {
-		st.RefreshToken = tr.RefreshToken
+	defer a.mu.Unlock()
+	// 按稳定 ID 找当前配置项（等待网络期间 SaveConfig 可能替换过配置指针）。
+	targetIdx := -1
+	for i := range a.config.MCPServers {
+		if a.config.MCPServers[i].ID == targetID {
+			targetIdx = i
+			break
+		}
 	}
-	if tr.ExpiresIn > 0 {
-		st.ExpiresAt = time.Now().Unix() + tr.ExpiresIn
+	if targetIdx < 0 {
+		return "刷新成功，但目标已被删除"
 	}
-	a.mu.Unlock()
+	snap := a.populatedOAuth(st)
+	au := &a.config.MCPServers[targetIdx].Auth
+	// 若配置项仍是同一个 OAuthState，更新镜像字段；否则把刷新后的状态挂到当前目标。
+	if au.OAuth == st && snap != nil {
+		au.AccessToken = snap.AccessToken
+		au.RefreshToken = snap.RefreshToken
+	}
 	if err := a.config.Save(); err != nil {
 		return "刷新成功但保存失败: " + err.Error()
 	}
@@ -515,6 +674,15 @@ func (a *App) ExportReport(kind string) string {
 		}
 	}
 	a.mu.Unlock()
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].Kind != entries[j].Kind {
+			return entries[i].Kind < entries[j].Kind
+		}
+		if entries[i].Name != entries[j].Name {
+			return entries[i].Name < entries[j].Name
+		}
+		return entries[i].URL < entries[j].URL
+	})
 
 	if len(entries) == 0 {
 		return "当前页还没有测试结果，先跑一次测试再导出"
@@ -540,9 +708,17 @@ func (a *App) AddMCPServer(s McpServerConfig) string {
 		s.ID = NewID("mcp")
 	}
 	a.mu.Lock()
-	a.config.MCPServers = append(a.config.MCPServers, s)
-	a.mu.Unlock()
+	defer a.mu.Unlock()
+	if a.configErr != "" {
+		return "配置加载失败，为避免覆盖原文件，请先修复或备份配置后重启"
+	}
+	old := a.config.MCPServers
+	next := make([]McpServerConfig, len(old), len(old)+1)
+	copy(next, old)
+	next = append(next, s)
+	a.config.MCPServers = next
 	if err := a.config.Save(); err != nil {
+		a.config.MCPServers = old
 		return err.Error()
 	}
 	return ""
@@ -556,9 +732,17 @@ func (a *App) AddA2AAgent(ag A2AAgentConfig) string {
 		ag.ID = NewID("a2a")
 	}
 	a.mu.Lock()
-	a.config.A2AAgents = append(a.config.A2AAgents, ag)
-	a.mu.Unlock()
+	defer a.mu.Unlock()
+	if a.configErr != "" {
+		return "配置加载失败，为避免覆盖原文件，请先修复或备份配置后重启"
+	}
+	old := a.config.A2AAgents
+	next := make([]A2AAgentConfig, len(old), len(old)+1)
+	copy(next, old)
+	next = append(next, ag)
+	a.config.A2AAgents = next
 	if err := a.config.Save(); err != nil {
+		a.config.A2AAgents = old
 		return err.Error()
 	}
 	return ""
@@ -566,26 +750,64 @@ func (a *App) AddA2AAgent(ag A2AAgentConfig) string {
 
 func (a *App) DeleteMCPServer(idx int) string {
 	a.mu.Lock()
-	if idx < len(a.config.MCPServers) {
-		a.config.MCPServers = append(a.config.MCPServers[:idx], a.config.MCPServers[idx+1:]...)
+	defer a.mu.Unlock()
+	if a.configErr != "" {
+		return "配置加载失败，为避免覆盖原文件，请先修复或备份配置后重启"
 	}
-	a.mu.Unlock()
+	if idx < 0 || idx >= len(a.config.MCPServers) {
+		return "目标不存在"
+	}
+	old := a.config.MCPServers
+	deletedID := old[idx].ID
+	next := make([]McpServerConfig, 0, len(old)-1)
+	next = append(next, old[:idx]...)
+	next = append(next, old[idx+1:]...)
+	a.config.MCPServers = next
 	if err := a.config.Save(); err != nil {
+		a.config.MCPServers = old
 		return err.Error()
+	}
+	a.prodArmed = ""
+	if a.oauthPending && a.oauthTargetID == deletedID {
+		a.cancelOAuthLocked("授权已取消：目标已被删除")
 	}
 	return ""
 }
 
 func (a *App) DeleteA2AAgent(idx int) string {
 	a.mu.Lock()
-	if idx < len(a.config.A2AAgents) {
-		a.config.A2AAgents = append(a.config.A2AAgents[:idx], a.config.A2AAgents[idx+1:]...)
+	defer a.mu.Unlock()
+	if a.configErr != "" {
+		return "配置加载失败，为避免覆盖原文件，请先修复或备份配置后重启"
 	}
-	a.mu.Unlock()
+	if idx < 0 || idx >= len(a.config.A2AAgents) {
+		return "目标不存在"
+	}
+	old := a.config.A2AAgents
+	next := make([]A2AAgentConfig, 0, len(old)-1)
+	next = append(next, old[:idx]...)
+	next = append(next, old[idx+1:]...)
+	a.config.A2AAgents = next
 	if err := a.config.Save(); err != nil {
+		a.config.A2AAgents = old
 		return err.Error()
 	}
+	a.prodArmed = ""
 	return ""
+}
+
+// cancelOAuthLocked 取消进行中的授权并使旧 goroutine 失效；调用方需持有 a.mu。
+func (a *App) cancelOAuthLocked(message string) {
+	if a.oauthCancel != nil {
+		a.oauthCancel()
+		a.oauthCancel = nil
+	}
+	a.oauthGen++
+	a.oauthTargetID = ""
+	a.oauthPending = false
+	a.oauthAuthURL = ""
+	a.oauthRedirect = ""
+	a.oauthProgress = message
 }
 
 // ─── 通知 ─────────────────────────────────────────────────────────────────
@@ -611,31 +833,65 @@ func (a *App) GetRunning() string {
 // ─── 批量 ─────────────────────────────────────────────────────────────────
 
 func (a *App) RunAll() string {
+	a.mu.Lock()
+	if a.configErr != "" {
+		A := a.configErr
+		a.mu.Unlock()
+		return "配置加载失败：" + A
+	}
+	if a.config.IsProd() && a.prodArmed != "run-all" {
+		a.prodArmed = "run-all"
+		a.mu.Unlock()
+		return "⚠️ 当前为生产环境，再点一次确认执行全部测试"
+	}
+	a.prodArmed = ""
+	a.mu.Unlock()
 	entries := runAllEntries()
 	if len(entries) == 0 {
 		return "配置中没有任何 MCP / A2A 目标"
 	}
 	path := DefaultReportPath()
-	WriteHTML(path, "A2AMCP 批量测试报告", entries)
+	if err := WriteHTML(path, "A2AMCP 批量测试报告", entries); err != nil {
+		return "报告写入失败: " + err.Error()
+	}
 	return fmt.Sprintf("批量完成: %d 项，报告: %s", len(entries), path)
 }
 
 // ─── 更新 ─────────────────────────────────────────────────────────────────
 
 func (a *App) CheckUpdate() string {
-	latest, name, hasUpdate := CheckUpdate()
-	if !hasUpdate {
+	info, err := CheckUpdateDetailed()
+	if err != nil {
+		return err.Error()
+	}
+	if !info.HasUpdate {
 		return fmt.Sprintf("已是最新版本 %s", currentVersion)
 	}
-	return fmt.Sprintf("发现新版本 %s（%s）", latest, name)
+	return fmt.Sprintf("发现新版本 %s（%s）", info.Latest, info.Name)
 }
 
 func (a *App) DownloadUpdate() string {
-	_, assetURL, hasUpdate := CheckUpdate()
-	if !hasUpdate {
+	info, err := CheckUpdateDetailed()
+	if err != nil {
+		return err.Error()
+	}
+	if !info.HasUpdate {
 		return "已是最新版本"
 	}
-	return DownloadAndUpdate(assetURL)
+	msg := DownloadAndUpdate(info.AssetURL)
+	if strings.HasPrefix(msg, "更新完成") {
+		a.mu.Lock()
+		ctx := a.ctx
+		a.mu.Unlock()
+		if ctx != nil {
+			// 给前端返回提示留出时间，然后退出旧进程；新进程已由 restartApp 启动。
+			go func() {
+				time.Sleep(1200 * time.Millisecond)
+				runtime.Quit(ctx)
+			}()
+		}
+	}
+	return msg
 }
 
 // ─── main ─────────────────────────────────────────────────────────────────
@@ -649,14 +905,14 @@ func main() {
 	app := NewApp()
 
 	err := wails.Run(&options.App{
-		Title:            "A2A / MCP 协议测试工具",
-		Width:            1024,
-		Height:           768,
+		Title:  "A2A / MCP 协议测试工具",
+		Width:  1024,
+		Height: 768,
 		AssetServer: &assetserver.Options{
 			Assets: assets,
 		},
 		BackgroundColour: &options.RGBA{R: 248, G: 249, B: 251, A: 1},
-		OnStartup:       app.startup,
+		OnStartup:        app.startup,
 		Bind: []interface{}{
 			app,
 		},

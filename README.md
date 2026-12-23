@@ -176,7 +176,7 @@ GUI 顶部「检查更新」会查 GitHub 最新 Release：
 {
   "schema_version": 2,
   "profile": "stable",
-  "tool_version": "0.12.0",
+  "tool_version": "0.12.1",
   "protocol_versions": ["2026-07-28", "2025-11-25"],
   "mcp_servers": [
     {

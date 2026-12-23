@@ -36,20 +36,20 @@ func taRules() *specRules {
 // taMetaKnownFields TA 规范 connector-meta.json 的合法字段集合
 // 依据规范 2.3 字段详解表
 var taMetaKnownFields = map[string]bool{
-	"name":                  true,
-	"name_cn":               true,
-	"description":           true,
-	"description_cn":        true,
-	"source":                true,
-	"type":                  true,
-	"auth_mode":             true,
-	"version":               true,
-	"examples_cn":           true,
-	"examples":              true,
-	"name_map":              true,
-	"description_map":       true,
-	"minTeleagentVersion":   true,
-	"maxTeleagentVersion":   true,
+	"name":                true,
+	"name_cn":             true,
+	"description":         true,
+	"description_cn":      true,
+	"source":              true,
+	"type":                true,
+	"auth_mode":           true,
+	"version":             true,
+	"examples_cn":         true,
+	"examples":            true,
+	"name_map":            true,
+	"description_map":     true,
+	"minTeleagentVersion": true,
+	"maxTeleagentVersion": true,
 }
 
 // validateUnknownFields TA 规范禁止规范外的私有字段（2.1 规则 8）
@@ -98,8 +98,8 @@ func validateUnknownFields(meta map[string]interface{}, rep *ConnectorReport, sp
 		}
 	}
 	if len(others) > 0 {
-		rep.add(LevelWarn, "META-13", "connector-meta.json",
+		rep.add(LevelError, "META-13", "connector-meta.json",
 			"包含规范外的私有字段: "+strings.Join(others, ", "),
-			"TA 规范要求提交物不得出现未定义的字段，未知字段会在校验阶段要求移除")
+			"TA 规范禁止未定义字段：请移除这些私有字段后重新提交")
 	}
 }

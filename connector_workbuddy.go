@@ -5,11 +5,11 @@ package main
 
 func workbuddyRules() *specRules {
 	return &specRules{
-		DisplayName:     "WorkBuddy",
-		LocaleSuffix:    "_zh",
-		MinVersionField: "minWorkbuddyVersion",
-		MaxVersionField: "maxWorkbuddyVersion",
-		AllowedTypes:    []string{"mcp", "cli"},
+		DisplayName:      "WorkBuddy",
+		LocaleSuffix:     "_zh",
+		MinVersionField:  "minWorkbuddyVersion",
+		MaxVersionField:  "maxWorkbuddyVersion",
+		AllowedTypes:     []string{"mcp", "cli"},
 		AllowedAuthModes: []string{"server-side", "token"},
 		// WorkBuddy 不强制 Server key / 目录名等于 source（仅建议）
 		ServerKeyMustEqualSource: false,

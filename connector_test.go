@@ -448,8 +448,8 @@ func TestConnectorCLITypeMismatch(t *testing.T) {
   "status":{"darwin":"a","linux":"a","win32":"a"},
   "unAuth":{"darwin":"a","linux":"a","win32":"a"}
 }`,
-		"icon.svg":                     validIconSVG,
-		"skills/test-skill/SKILL.md":   "---\nname: test-skill\ndescription: test 技能用于验证\n---\n\n# Test\n\n这是一个用于测试的 Skill 文档，包含足够长度的正文内容以便通过内容充实度检查。",
+		"icon.svg":                   validIconSVG,
+		"skills/test-skill/SKILL.md": "---\nname: test-skill\ndescription: test 技能用于验证\n---\n\n# Test\n\n这是一个用于测试的 Skill 文档，包含足够长度的正文内容以便通过内容充实度检查。",
 	}
 	rep := ValidateConnectorZip(buildZip(t, pkg))
 	if !hasRule(rep, "CLI-01") {

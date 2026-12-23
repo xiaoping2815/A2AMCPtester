@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react'
+import React, { useState, useEffect, useCallback, useRef } from 'react'
 import { ConfigProvider, Layout, Tabs, Table, Button, Modal, Form, Input, InputNumber, Select, Card, Tag, Space, Typography, message, Empty, Divider, Alert } from 'antd'
 import {
   PlusOutlined, DeleteOutlined, PlayCircleOutlined, ToolOutlined,
@@ -13,6 +13,56 @@ const { TextArea } = Input
 
 const Go = window.go?.main?.App || {}
 const call = async (m, ...a) => { try { return await Go[m](...a) } catch(e) { return 'ERROR: ' + e } }
+
+const isRecord = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
+
+// 生成前端临时唯一 ID；后端 SaveConfig 也会为缺失/重复 ID 兜底迁移
+const genConfigId = (prefix = 'cfg') => {
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return `${prefix}-${crypto.randomUUID()}`
+    }
+  } catch { /* 回退到时间戳 + 随机数 */ }
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2)}`
+}
+
+// temperature：留空用默认 0.7；显式 0 保留 0；非法返回 NaN
+const parseTemperatureValue = (raw) => {
+  const s = raw === undefined || raw === null ? '' : String(raw).trim()
+  if (s === '') return 0.7
+  if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(s)) return NaN
+  const n = Number(s)
+  if (!Number.isFinite(n) || n < 0) return NaN
+  return n
+}
+
+// max_tokens：留空/0 为 0；必须是非负整数（Go 侧字段为 uint32）；非法返回 NaN
+const parseMaxTokensValue = (raw) => {
+  const s = raw === undefined || raw === null ? '' : String(raw).trim()
+  if (s === '') return 0
+  if (!/^\d+$/.test(s)) return NaN
+  const n = Number(s)
+  if (!Number.isSafeInteger(n) || n > 0xffffffff) return NaN
+  return n
+}
+
+const temperatureRule = {
+  validator: (_, value) => {
+    const s = value === undefined || value === null ? '' : String(value).trim()
+    if (s === '') return Promise.resolve()
+    if (Number.isNaN(parseTemperatureValue(s))) return Promise.reject(new Error('temperature 需为不小于 0 的数字，留空默认 0.7'))
+    return Promise.resolve()
+  },
+}
+
+const maxTokensRule = {
+  validator: (_, value) => {
+    const s = value === undefined || value === null ? '' : String(value).trim()
+    if (s === '') return Promise.resolve()
+    if (Number.isNaN(parseMaxTokensValue(s))) return Promise.reject(new Error('max_tokens 需为不小于 0 的整数（0 或留空表示不传）'))
+    return Promise.resolve()
+  },
+}
 
 // Go 后端 JSON 字段为 snake_case；AuthConfig 无 Label() 方法，需前端自行计算
 const authLabel = (a) => {
@@ -34,22 +84,118 @@ const copyText = async (t) => {
 export default function App() {
   const [config, setConfig] = useState(null)
   const [configPath, setConfigPath] = useState('')
+  const [configError, setConfigError] = useState('')
   const [activeTab, setActiveTab] = useState('mcp')
+  const [exporting, setExporting] = useState(false)
+  const [checkingUpdate, setCheckingUpdate] = useState(false)
 
   const refresh = useCallback(async () => {
+    setConfigError('')
     const cfg = await call('GetConfig')
+    // 失败时 call() 返回 'ERROR: ...'，不能把它当配置对象渲染
+    if (!isRecord(cfg)) {
+      const detail = typeof cfg === 'string' && cfg.trim() ? cfg : '后端返回了无效的配置数据'
+      setConfigError(detail)
+      return detail
+    }
+    // 新后端会以空配置外壳 + GetConfigError 报告配置加载失败；旧后端没有该绑定则跳过
+    if (typeof Go.GetConfigError === 'function') {
+      const loadErr = await call('GetConfigError')
+      if (typeof loadErr === 'string' && loadErr.trim() && !loadErr.startsWith('ERROR:')) {
+        setConfigError(loadErr)
+        return loadErr
+      }
+    }
     setConfig(cfg)
-    setConfigPath(await call('GetConfigPath'))
+    const p = await call('GetConfigPath')
+    setConfigPath(typeof p === 'string' && !p.startsWith('ERROR:') ? p : '')
+    return ''
   }, [])
 
   useEffect(() => { refresh() }, [refresh])
 
   const handleSave = async (newCfg) => {
     const err = await call('SaveConfig', newCfg)
-    if (err) { message.error(err) } else { message.success('已保存'); refresh() }
+    if (err) {
+      const text = typeof err === 'string' ? err : String(err)
+      message.error(text)
+      return text
+    }
+    message.success('已保存')
+    const refreshErr = await refresh()
+    if (refreshErr) message.warning('已保存，但刷新配置失败：' + refreshErr)
+    return ''
   }
 
-  if (!config) return <div style={{ padding: 40, textAlign: 'center' }}>加载中…</div>
+  if (!config) {
+    return (
+      <ConfigProvider locale={zhCN} theme={{ token: { colorPrimary: '#3b82f6', borderRadius: 8 } }}>
+        <div style={{ padding: 40, textAlign: 'center' }}>
+          {configError ? (
+            <Alert
+              type="error"
+              showIcon
+              message="加载配置失败"
+              description={
+                <div>
+                  <div>{configError}</div>
+                  <Button type="primary" style={{ marginTop: 12 }} onClick={() => refresh()}>重试</Button>
+                </div>
+              }
+            />
+          ) : '加载中…'}
+        </div>
+      </ConfigProvider>
+    )
+  }
+
+  const exportReport = async () => {
+    if (exporting) return
+    setExporting(true)
+    try {
+      const result = await call('ExportReport', activeTab === 'service' ? 'all' : activeTab === 'a2a' ? 'A2A' : activeTab === 'openai' ? 'OpenAI' : 'MCP')
+      message.info(result)
+    } finally {
+      setExporting(false)
+    }
+  }
+
+  const checkUpdate = async () => {
+    if (checkingUpdate) return
+    setCheckingUpdate(true)
+    try {
+      const msg = await call('CheckUpdate')
+      if (typeof msg !== 'string') { message.error('检查更新失败：返回结果异常'); return }
+      if (/失败|ERROR/i.test(msg)) { message.error(msg); return }
+      if (!msg.trim()) { message.error('检查更新失败：后端未返回结果'); return }
+      if (msg.includes('发现新版本')) {
+        Modal.confirm({
+          title: '发现新版本',
+          content: msg + '，是否立即下载更新？',
+          okText: '更新',
+          cancelText: '取消',
+          onOk: async () => {
+            const hide = message.loading('正在下载更新…', 0)
+            let result
+            try {
+              result = await call('DownloadUpdate')
+            } finally {
+              hide()
+            }
+            const text = typeof result === 'string' ? result : String(result ?? '')
+            if (!text.trim() || /失败|不支持|ERROR/i.test(text)) message.error(text || '下载更新失败')
+            else message.info(text)
+          },
+        })
+      } else if (msg.includes('已是最新版本')) {
+        message.success(msg)
+      } else {
+        message.warning(msg)
+      }
+    } finally {
+      setCheckingUpdate(false)
+    }
+  }
 
   const items = [
     { key: 'mcp', label: 'MCP', children: <MCPPage config={config} onRefresh={refresh} onSave={handleSave} /> },
@@ -67,39 +213,31 @@ export default function App() {
           <Tag color="success" style={{ flexShrink: 0, margin: 0 }}>{config.profile || 'stable'}</Tag>
         </Header>
         <Content style={{ padding: 16, overflow: 'auto', background: '#f8f9fb' }}>
+          {configError && (
+            <Alert
+              type="error"
+              showIcon
+              message="配置刷新失败"
+              description={configError}
+              action={<Button size="small" onClick={() => refresh()}>重试</Button>}
+              style={{ marginBottom: 12 }}
+            />
+          )}
           <div style={{ display: 'block', marginBottom: 8 }}>
             {activeTab !== 'connector' && (
               <button
                 type="button"
-                style={{ padding: '4px 12px', borderRadius: 6, border: '1px solid #3b82f6', background: '#3b82f6', color: '#fff', cursor: 'pointer', marginRight: 8 }}
-                onClick={async () => {
-                  message.info(await call('ExportReport', activeTab === 'service' ? 'all' : activeTab === 'a2a' ? 'A2A' : activeTab === 'openai' ? 'OpenAI' : 'MCP'))
-                }}
-              >导出 HTML</button>
+                disabled={exporting}
+                style={{ padding: '4px 12px', borderRadius: 6, border: '1px solid #3b82f6', background: '#3b82f6', color: '#fff', cursor: exporting ? 'not-allowed' : 'pointer', opacity: exporting ? 0.65 : 1, marginRight: 8 }}
+                onClick={exportReport}
+              >{exporting ? '导出中…' : '导出 HTML'}</button>
             )}
             <button
               type="button"
-              style={{ padding: '4px 12px', borderRadius: 6, border: '1px solid #3b82f6', background: '#fff', color: '#3b82f6', cursor: 'pointer' }}
-              onClick={async () => {
-                const msg = await call('CheckUpdate')
-                if (msg.includes('发现新版本')) {
-                  Modal.confirm({
-                    title: '发现新版本',
-                    content: msg + '，是否立即下载更新？',
-                    okText: '更新',
-                    cancelText: '取消',
-                    onOk: async () => {
-                      const hide = message.loading('正在下载更新…', 0)
-                      const result = await call('DownloadUpdate')
-                      hide()
-                      message.info(result)
-                    },
-                  })
-                } else {
-                  message.success(msg)
-                }
-              }}
-            >检查更新</button>
+              disabled={checkingUpdate}
+              style={{ padding: '4px 12px', borderRadius: 6, border: '1px solid #3b82f6', background: '#fff', color: '#3b82f6', cursor: checkingUpdate ? 'not-allowed' : 'pointer', opacity: checkingUpdate ? 0.65 : 1 }}
+              onClick={checkUpdate}
+            >{checkingUpdate ? '检查中…' : '检查更新'}</button>
           </div>
           <Tabs items={items} activeKey={activeTab} onChange={setActiveTab} />
         </Content>
@@ -113,63 +251,193 @@ export default function App() {
 function MCPPage({ config, onRefresh }) {
   const [results, setResults] = useState({})
   const [oauthStates, setOauthStates] = useState({})
-  const [toolTarget, setToolTarget] = useState(null)
+  const [toolTargetId, setToolTargetId] = useState(null)
   const [toolForm] = Form.useForm()
   const [modalOpen, setModalOpen] = useState(false)
   const [form] = Form.useForm()
+  const [saving, setSaving] = useState(false)
+  const [deletingId, setDeletingId] = useState(null)
+  const deletingRef = useRef(null)
+  const [testingId, setTestingId] = useState(null)
+  const testingRef = useRef(null)
   // OAuth 授权弹窗状态
   const [oauthOpen, setOauthOpen] = useState(false)
   const [oauthInfo, setOauthInfo] = useState({ state: 'idle', authURL: '', redirect: '', progress: '' })
+  const [oauthRun, setOauthRun] = useState(0)
+  const oauthSessionRef = useRef(0)
+  const oauthFinishedRef = useRef(false)
+  const oauthTimerRef = useRef(null)
 
-  const serverList = config.mcp_servers || []
+  const serverList = Array.isArray(config.mcp_servers) ? config.mcp_servers : []
 
   const loadResults = useCallback(async () => {
+    const list = Array.isArray(config.mcp_servers) ? config.mcp_servers : []
     const r = {}
-    for (const s of serverList) { r[s.id] = await call('GetResult', s.id) }
+    for (const s of list) { r[s.id] = await call('GetResult', s.id) }
     setResults(r)
     const o = {}
-    for (let i = 0; i < serverList.length; i++) {
-      o[serverList[i].id] = await call('GetOAuthStatus', i)
+    for (let i = 0; i < list.length; i++) {
+      o[list[i].id] = await call('GetOAuthStatus', i)
     }
     setOauthStates(o)
   }, [config])
 
   useEffect(() => { loadResults() }, [loadResults])
 
-  // 授权弹窗打开时轮询后端状态
+  // 轮询闭包始终调用最新的 loadResults / onRefresh，避免旧 config 快照
+  const loadResultsRef = useRef(loadResults)
+  const onRefreshRef = useRef(onRefresh)
   useEffect(() => {
-    if (!oauthOpen) return
-    let alive = true
-    const tick = async () => {
-      const raw = await call('GetOAuthPending')
-      if (!alive || typeof raw !== 'string' || !raw.includes('\x01')) return
-      const parts = raw.split('\x01')
-      const [state, authURL, redirect, progress] = parts
-      setOauthInfo({ state, authURL, redirect, progress })
-      if (state === 'done') loadResults()
-    }
-    tick()
-    const timer = setInterval(tick, 1500)
-    return () => { alive = false; clearInterval(timer) }
-  }, [oauthOpen, loadResults])
+    loadResultsRef.current = loadResults
+    onRefreshRef.current = onRefresh
+  }, [loadResults, onRefresh])
 
-  const test = async (i) => {
-    const msg = await call('TestMCP', i)
-    if (msg?.startsWith('⚠')) { message.warning(msg); return }
-    if (msg) { message.error(msg); return }
-    message.success('测试完成'); loadResults()
+  // 授权弹窗打开时轮询后端状态；done 后停止轮询，并且每个授权会话只刷新一次
+  useEffect(() => {
+    if (!oauthOpen || oauthFinishedRef.current) return undefined
+    const session = oauthSessionRef.current
+    let alive = true
+    let stopped = false
+    let inFlight = false
+    const stopPolling = () => {
+      stopped = true
+      if (oauthTimerRef.current) {
+        clearInterval(oauthTimerRef.current)
+        oauthTimerRef.current = null
+      }
+    }
+    const refreshAfterOAuth = async () => {
+      try { await loadResultsRef.current?.() } catch { /* 结果刷新失败不阻塞配置刷新 */ }
+      try { await onRefreshRef.current?.() } catch { /* 顶层配置刷新失败由 App 显示错误 */ }
+    }
+    const tick = async () => {
+      if (!alive || stopped || inFlight || oauthFinishedRef.current || oauthSessionRef.current !== session) return
+      inFlight = true
+      let raw
+      try {
+        raw = await call('GetOAuthPending')
+      } finally {
+        inFlight = false
+      }
+      // await 返回后再次检查：弹窗已关闭、流程已失败或已开启新会话时不再 setState
+      if (!alive || stopped || oauthFinishedRef.current || oauthSessionRef.current !== session) return
+      if (typeof raw !== 'string' || !raw.includes('\x01')) return
+      const [state, authURL = '', redirect = '', ...rest] = raw.split('\x01')
+      const progress = rest.join('\x01')
+      if (state === 'done') {
+        stopPolling()
+        alive = false
+        oauthFinishedRef.current = true
+        setOauthInfo({ state, authURL, redirect, progress })
+        // 后端已保存新凭据：刷新测试结果和顶层 config（旧 config 快照不能回写覆盖）
+        refreshAfterOAuth()
+        return
+      }
+      // 忽略空的 idle，保留「正在启动授权流程…」；其余进度照常展示
+      if (state === 'pending' || progress) {
+        setOauthInfo({ state, authURL, redirect, progress })
+      }
+    }
+    oauthTimerRef.current = setInterval(tick, 1500)
+    tick()
+    return () => {
+      alive = false
+      stopped = true
+      if (oauthTimerRef.current) {
+        clearInterval(oauthTimerRef.current)
+        oauthTimerRef.current = null
+      }
+    }
+  }, [oauthOpen, oauthRun])
+
+  const test = async (i, id) => {
+    if (testingRef.current !== null || deletingRef.current !== null) return
+    testingRef.current = id
+    setTestingId(id)
+    try {
+      const msg = await call('TestMCP', i)
+      if (msg?.startsWith('⚠')) { message.warning(msg); return }
+      if (msg) { message.error(msg); return }
+      message.success('测试完成')
+      await loadResults()
+    } finally {
+      testingRef.current = null
+      setTestingId(null)
+    }
   }
 
-  const del = async (i) => { await call('DeleteMCPServer', i); onRefresh() }
+  const releaseDeleteLock = () => {
+    deletingRef.current = null
+    setDeletingId(null)
+  }
+
+  const del = (r, i) => {
+    if (deletingRef.current !== null || testingRef.current !== null) return
+    const id = r.id
+    let submitting = false
+    deletingRef.current = id
+    setDeletingId(id)
+    Modal.confirm({
+      title: '确认删除 MCP Server',
+      content: `确定要删除「${r.name || r.url || id}」吗？删除后不可恢复。`,
+      okText: '删除',
+      cancelText: '取消',
+      okButtonProps: { danger: true },
+      onCancel: () => { if (!submitting) releaseDeleteLock() },
+      onOk: async () => {
+        if (submitting) return
+        submitting = true
+        try {
+          const err = await call('DeleteMCPServer', i)
+          if (err) {
+            message.error(typeof err === 'string' ? err : String(err))
+            return
+          }
+          message.success('已删除')
+          setToolTargetId(prev => (prev === id ? null : prev))
+          const refreshErr = await onRefreshRef.current?.()
+          if (refreshErr) message.warning('已删除，但刷新配置失败：' + refreshErr)
+        } finally {
+          releaseDeleteLock()
+        }
+      },
+    })
+  }
 
   const startOAuth = async (i) => {
+    if (deletingRef.current !== null || testingRef.current !== null) return
+    const session = oauthSessionRef.current + 1
+    oauthSessionRef.current = session
+    oauthFinishedRef.current = false
+    if (oauthTimerRef.current) {
+      clearInterval(oauthTimerRef.current)
+      oauthTimerRef.current = null
+    }
+    setOauthRun(session)
     setOauthInfo({ state: 'pending', authURL: '', redirect: '', progress: '正在启动授权流程…' })
     setOauthOpen(true)
     const msg = await call('StartOAuthAsync', i, 300)
-    if (msg && msg !== '授权流程已启动') message.warning(msg)
+    // 弹窗已关闭或已发起新的授权流程：忽略过期回调
+    if (oauthSessionRef.current !== session) return
+    if (msg === '授权流程已启动') return
+    // 启动失败：立即结束轮询并把弹窗从「准备中」切到明确的错误态
+    const text = typeof msg === 'string' && msg.trim() ? msg : '授权流程启动失败'
+    oauthFinishedRef.current = true
+    if (oauthTimerRef.current) {
+      clearInterval(oauthTimerRef.current)
+      oauthTimerRef.current = null
+    }
+    setOauthInfo({ state: 'done', authURL: '', redirect: '', progress: text.startsWith('❌') ? text : `❌ ${text}` })
+    message.warning(text)
   }
 
   const closeOAuth = async () => {
+    // 使在途的启动回调/轮询结果失效，并立即停表
+    oauthSessionRef.current += 1
+    if (oauthTimerRef.current) {
+      clearInterval(oauthTimerRef.current)
+      oauthTimerRef.current = null
+    }
     setOauthOpen(false)
     await call('ClearOAuthPending')
   }
@@ -184,6 +452,7 @@ function MCPPage({ config, onRefresh }) {
   }
 
   const refreshToken = async (i) => {
+    if (deletingRef.current !== null || testingRef.current !== null) return
     const msg = await call('RefreshOAuth', i)
     message.info(msg)
     loadResults()
@@ -198,23 +467,43 @@ function MCPPage({ config, onRefresh }) {
   }
 
   const save = async () => {
-    const v = await form.validateFields()
+    if (saving) return
+    let v
+    try { v = await form.validateFields() } catch { return }
     const name = v.url ? v.url.replace(/^https?:\/\//, '').replace(/\/.*$/, '') : 'server'
     const obj = {
       id: '', name, url: v.url,
       auth: { type: v.auth || 'none', token: v.token || '' },
       protocol_version: v.ver || 'auto',
     }
-    const err = await call('AddMCPServer', obj)
-    if (err) { message.error(err); return }
-    message.success('已添加'); setModalOpen(false); onRefresh()
+    setSaving(true)
+    try {
+      const err = await call('AddMCPServer', obj)
+      if (err) { message.error(typeof err === 'string' ? err : String(err)); return }
+      message.success('已添加')
+      setModalOpen(false)
+      const refreshErr = await onRefreshRef.current?.()
+      if (refreshErr) message.warning('已添加，但刷新配置失败：' + refreshErr)
+    } finally {
+      setSaving(false)
+    }
   }
 
   const runTool = async () => {
+    // 目标 ID 稳定；执行时在当前列表重新定位下标，目标已被删除则不调用后端
+    const idx = toolTargetId === null ? -1 : serverList.findIndex(s => s.id === toolTargetId)
+    if (idx < 0) {
+      message.warning('原试调用目标已不存在（可能已被删除），请重新选择目标')
+      return
+    }
     const v = await toolForm.validateFields()
-    const r = await call('CallTool', toolTarget, v.tool, v.args || '{}')
+    const r = await call('CallTool', idx, v.tool, v.args || '{}')
     Modal.info({ title: '调用结果', content: <pre style={{ whiteSpace: 'pre-wrap', fontSize: 12 }}>{r}</pre>, width: 600 })
   }
+
+  const toolTargetIndex = toolTargetId === null ? -1 : serverList.findIndex(s => s.id === toolTargetId)
+  const toolTarget = toolTargetIndex >= 0 ? serverList[toolTargetIndex] : null
+  const busy = deletingId !== null || testingId !== null
 
   const columns = [
     { title: '状态', dataIndex: 'status', width: 74, render: (_, r) => {
@@ -233,15 +522,15 @@ function MCPPage({ config, onRefresh }) {
     }},
     { title: '操作', width: 290, render: (_, r, i) => (
       <Space size="small" wrap>
-        <Button type="primary" size="small" icon={<PlayCircleOutlined />} onClick={() => test(i)}>测试</Button>
+        <Button type="primary" size="small" icon={<PlayCircleOutlined />} loading={testingId === r.id} disabled={busy && testingId !== r.id} onClick={() => test(i, r.id)}>测试</Button>
         {r.auth?.type === 'oauth' && (
-          <Button size="small" onClick={() => startOAuth(i)}>授权</Button>
+          <Button size="small" disabled={busy} onClick={() => startOAuth(i)}>授权</Button>
         )}
         {r.auth?.type === 'oauth' && oauthStates[r.id]?.includes('过期') && (
-          <Button size="small" onClick={() => refreshToken(i)}>刷新</Button>
+          <Button size="small" disabled={busy} onClick={() => refreshToken(i)}>刷新</Button>
         )}
-        <Button size="small" icon={<ToolOutlined />} onClick={() => setToolTarget(i)}>调用</Button>
-        <Button size="small" danger icon={<DeleteOutlined />} onClick={() => del(i)} />
+        <Button size="small" icon={<ToolOutlined />} disabled={busy} onClick={() => setToolTargetId(r.id)}>调用</Button>
+        <Button size="small" danger icon={<DeleteOutlined />} loading={deletingId === r.id} disabled={busy && deletingId !== r.id} onClick={() => del(r, i)} />
       </Space>
     )},
   ]
@@ -249,7 +538,7 @@ function MCPPage({ config, onRefresh }) {
   return (
     <div>
       <Space style={{ marginBottom: 16 }}>
-        <Button type="primary" icon={<PlusOutlined />} onClick={() => { form.resetFields(); setModalOpen(true) }}>添加 Server</Button>
+        <Button type="primary" icon={<PlusOutlined />} disabled={busy || saving} onClick={() => { form.resetFields(); setModalOpen(true) }}>添加 Server</Button>
         <Text type="secondary">共 {serverList.length} 个</Text>
       </Space>
 
@@ -263,15 +552,25 @@ function MCPPage({ config, onRefresh }) {
         locale={{ emptyText: '暂无 MCP Server，点上方「添加 Server」新建' }}
       />
 
-      {toolTarget !== null && (
-        <Card title={`试调用工具（目标: ${serverList[toolTarget]?.name}）`} size="small" style={{ marginBottom: 16 }}
-          extra={<Button size="small" onClick={() => setToolTarget(null)}>收起</Button>}>
-          <Form form={toolForm} layout="inline" onFinish={runTool}>
-          <Form.Item name="tool" label="工具名" rules={[{ required: true }]}><Input placeholder="echo" /></Form.Item>
-          <Form.Item name="args" label="参数 JSON"><TextArea rows={2} placeholder="{}" style={{ width: 300 }} /></Form.Item>
-          <Form.Item><Button type="primary" htmlType="submit" icon={<ThunderboltOutlined />}>执行调用</Button></Form.Item>
-          </Form>
-        </Card>
+      {toolTargetId !== null && (
+        toolTarget ? (
+          <Card title={`试调用工具（目标: ${toolTarget.name}）`} size="small" style={{ marginBottom: 16 }}
+            extra={<Button size="small" onClick={() => setToolTargetId(null)}>收起</Button>}>
+            <Form form={toolForm} layout="inline" onFinish={runTool}>
+              <Form.Item name="tool" label="工具名" rules={[{ required: true }]}><Input placeholder="echo" /></Form.Item>
+              <Form.Item name="args" label="参数 JSON"><TextArea rows={2} placeholder="{}" style={{ width: 300 }} /></Form.Item>
+              <Form.Item><Button type="primary" htmlType="submit" icon={<ThunderboltOutlined />} disabled={busy}>执行调用</Button></Form.Item>
+            </Form>
+          </Card>
+        ) : (
+          <Alert
+            type="warning"
+            showIcon
+            message="原试调用目标已不存在（可能已被删除），请重新选择目标"
+            action={<Button size="small" onClick={() => setToolTargetId(null)}>收起</Button>}
+            style={{ marginBottom: 16 }}
+          />
+        )
       )}
 
       <Card title="测试结果" size="small">
@@ -283,7 +582,7 @@ function MCPPage({ config, onRefresh }) {
         {!serverList.some(s => results[s.id]) && <Empty description="暂无结果，点击测试运行" />}
       </Card>
 
-      <Modal title="新增 MCP Server" open={modalOpen} onOk={save} onCancel={() => setModalOpen(false)} width={540} okText="添加" cancelText="取消">
+      <Modal title="新增 MCP Server" open={modalOpen} onOk={save} onCancel={() => { if (!saving) setModalOpen(false) }} width={540} okText="添加" cancelText="取消" confirmLoading={saving}>
           <Form form={form} layout="vertical">
             <Form.Item name="url" label="URL" rules={[{ required: true, message: '请填写 URL' }]}>
               <Input placeholder="https://host/mcp" />
@@ -351,36 +650,105 @@ function A2APage({ config, onRefresh }) {
   const [results, setResults] = useState({})
   const [modalOpen, setModalOpen] = useState(false)
   const [form] = Form.useForm()
+  const [saving, setSaving] = useState(false)
+  const [deletingId, setDeletingId] = useState(null)
+  const deletingRef = useRef(null)
+  const [testingId, setTestingId] = useState(null)
+  const testingRef = useRef(null)
 
-  const agentList = config.a2a_agents || []
+  const agentList = Array.isArray(config.a2a_agents) ? config.a2a_agents : []
 
   const loadResults = useCallback(async () => {
+    const list = Array.isArray(config.a2a_agents) ? config.a2a_agents : []
     const r = {}
-    for (const a of agentList) { r[a.id] = await call('GetResult', a.id) }
+    for (const a of list) { r[a.id] = await call('GetResult', a.id) }
     setResults(r)
   }, [config])
 
   useEffect(() => { loadResults() }, [loadResults])
 
-  const test = async (i) => {
-    const msg = await call('TestA2A', i)
-    if (msg?.startsWith('⚠')) { message.warning(msg); return }
-    if (msg) { message.error(msg); return }
-    message.success('测试完成'); loadResults()
+  const onRefreshRef = useRef(onRefresh)
+  useEffect(() => { onRefreshRef.current = onRefresh }, [onRefresh])
+
+  const test = async (i, id) => {
+    if (testingRef.current !== null || deletingRef.current !== null) return
+    testingRef.current = id
+    setTestingId(id)
+    try {
+      const msg = await call('TestA2A', i)
+      if (msg?.startsWith('⚠')) { message.warning(msg); return }
+      if (msg) { message.error(msg); return }
+      message.success('测试完成')
+      await loadResults()
+    } finally {
+      testingRef.current = null
+      setTestingId(null)
+    }
   }
 
-  const del = async (i) => { await call('DeleteA2AAgent', i); onRefresh() }
+  const releaseDeleteLock = () => {
+    deletingRef.current = null
+    setDeletingId(null)
+  }
+
+  const del = (r, i) => {
+    if (deletingRef.current !== null || testingRef.current !== null) return
+    const id = r.id
+    let submitting = false
+    deletingRef.current = id
+    setDeletingId(id)
+    Modal.confirm({
+      title: '确认删除 A2A Agent',
+      content: `确定要删除「${r.name || r.url || id}」吗？删除后不可恢复。`,
+      okText: '删除',
+      cancelText: '取消',
+      okButtonProps: { danger: true },
+      onCancel: () => { if (!submitting) releaseDeleteLock() },
+      onOk: async () => {
+        if (submitting) return
+        submitting = true
+        try {
+          const err = await call('DeleteA2AAgent', i)
+          if (err) {
+            message.error(typeof err === 'string' ? err : String(err))
+            return
+          }
+          message.success('已删除')
+          const refreshErr = await onRefreshRef.current?.()
+          if (refreshErr) message.warning('已删除，但刷新配置失败：' + refreshErr)
+        } finally {
+          releaseDeleteLock()
+        }
+      },
+    })
+  }
 
   const save = async () => {
-    const v = await form.validateFields()
+    if (saving) return
+    let v
+    try { v = await form.validateFields() } catch { return }
     const name = v.url ? v.url.replace(/^https?:\/\//, '').replace(/\/.*$/, '') : 'agent'
     const obj = {
       id: '', name, url: v.url,
       auth: { type: v.auth || 'none', token: v.token || '' },
     }
-    const err = await call('AddA2AAgent', obj)
-    if (err) { message.error(err) } else { message.success('已添加'); setModalOpen(false); onRefresh() }
+    setSaving(true)
+    try {
+      const err = await call('AddA2AAgent', obj)
+      if (err) {
+        message.error(typeof err === 'string' ? err : String(err))
+        return
+      }
+      message.success('已添加')
+      setModalOpen(false)
+      const refreshErr = await onRefreshRef.current?.()
+      if (refreshErr) message.warning('已添加，但刷新配置失败：' + refreshErr)
+    } finally {
+      setSaving(false)
+    }
   }
+
+  const busy = deletingId !== null || testingId !== null
 
   const columns = [
     { title: '状态', dataIndex: 'status', width: 80, render: (_, r) => {
@@ -392,8 +760,8 @@ function A2APage({ config, onRefresh }) {
     { title: '鉴权', dataIndex: 'auth', width: 80, render: a => authLabel(a) },
     { title: '操作', width: 120, render: (_, r, i) => (
       <Space size="small">
-        <Button type="primary" size="small" icon={<PlayCircleOutlined />} onClick={() => test(i)}>测试</Button>
-        <Button size="small" danger icon={<DeleteOutlined />} onClick={() => del(i)} />
+        <Button type="primary" size="small" icon={<PlayCircleOutlined />} loading={testingId === r.id} disabled={busy && testingId !== r.id} onClick={() => test(i, r.id)}>测试</Button>
+        <Button size="small" danger icon={<DeleteOutlined />} loading={deletingId === r.id} disabled={busy && deletingId !== r.id} onClick={() => del(r, i)} />
       </Space>
     )},
   ]
@@ -401,7 +769,7 @@ function A2APage({ config, onRefresh }) {
   return (
     <div>
       <Space style={{ marginBottom: 16 }}>
-        <Button type="primary" icon={<PlusOutlined />} onClick={() => { form.resetFields(); setModalOpen(true) }}>添加 Agent</Button>
+        <Button type="primary" icon={<PlusOutlined />} disabled={busy || saving} onClick={() => { form.resetFields(); setModalOpen(true) }}>添加 Agent</Button>
         <Text type="secondary">共 {agentList.length} 个</Text>
       </Space>
 
@@ -424,7 +792,7 @@ function A2APage({ config, onRefresh }) {
         {!agentList.some(a => results[a.id]) && <Empty description="暂无结果" />}
       </Card>
 
-      <Modal title="新增 A2A Agent" open={modalOpen} onOk={save} onCancel={() => setModalOpen(false)} width={500} okText="添加" cancelText="取消">
+      <Modal title="新增 A2A Agent" open={modalOpen} onOk={save} onCancel={() => { if (!saving) setModalOpen(false) }} width={500} okText="添加" cancelText="取消" confirmLoading={saving}>
           <Form form={form} layout="vertical">
             <Form.Item name="url" label="URL" rules={[{ required: true, message: '请填写 URL' }]}>
               <Input placeholder="http://agent-host" />
@@ -442,39 +810,90 @@ function A2APage({ config, onRefresh }) {
 function OpenAIPage({ config, onSave }) {
   const [modalOpen, setModalOpen] = useState(false)
   const [form] = Form.useForm()
+  const [saving, setSaving] = useState(false)
+  const [deletingIdx, setDeletingIdx] = useState(null)
+  const deletingRef = useRef(null)
 
-  const cfgList = config.openai_configs || []
+  const cfgList = Array.isArray(config.openai_configs) ? config.openai_configs : []
 
   const save = async () => {
-    const v = await form.validateFields()
+    if (saving) return
+    let v
+    try { v = await form.validateFields() } catch { return }
+    const temperature = parseTemperatureValue(v.temp)
+    if (Number.isNaN(temperature)) { message.error('temperature 非法：请输入不小于 0 的数字，留空默认 0.7'); return }
+    const maxTokens = parseMaxTokensValue(v.max)
+    if (Number.isNaN(maxTokens)) { message.error('max_tokens 非法：请输入不小于 0 的整数（0 或留空为不传）'); return }
     const newCfg = JSON.parse(JSON.stringify(config))
-    newCfg.openai_configs = newCfg.openai_configs || []
+    newCfg.openai_configs = Array.isArray(newCfg.openai_configs) ? newCfg.openai_configs : []
     const name = v.base ? v.base.replace(/^https?:\/\//, '').replace(/\/.*$/, '') : 'llm'
     newCfg.openai_configs.push({
-      id: '', name, base_url: v.base, api_key: v.key || '', model: v.model || '',
-      temperature: parseFloat(v.temp) || 0.7, max_tokens: parseInt(v.max) || 0, system_prompt: '',
+      id: genConfigId('ai'), name, base_url: v.base, api_key: v.key || '', model: v.model || '',
+      temperature, max_tokens: maxTokens, system_prompt: '',
     })
-    onSave(newCfg)
-    setModalOpen(false)
+    setSaving(true)
+    try {
+      // handleSave 返回 '' 表示保存并刷新成功；返回错误文本时保持弹窗与表单内容
+      const err = await onSave(newCfg)
+      if (err) return
+      setModalOpen(false)
+      form.resetFields()
+    } catch (e) {
+      message.error('保存失败：' + (e?.message || e))
+    } finally {
+      setSaving(false)
+    }
   }
 
-  const del = async (i) => {
-    const newCfg = JSON.parse(JSON.stringify(config))
-    newCfg.openai_configs.splice(i, 1)
-    onSave(newCfg)
+  const del = (i) => {
+    if (deletingRef.current !== null || saving) return
+    const target = cfgList[i]
+    if (!target) return
+    let submitting = false
+    deletingRef.current = i
+    setDeletingIdx(i)
+    Modal.confirm({
+      title: '确认删除模型配置',
+      content: `确定要删除模型配置「${target.name || target.model || target.base_url || ''}」吗？`,
+      okText: '删除',
+      cancelText: '取消',
+      okButtonProps: { danger: true },
+      onCancel: () => {
+        if (submitting) return
+        deletingRef.current = null
+        setDeletingIdx(null)
+      },
+      onOk: async () => {
+        if (submitting) return
+        submitting = true
+        try {
+          const newCfg = JSON.parse(JSON.stringify(config))
+          newCfg.openai_configs = Array.isArray(newCfg.openai_configs) ? newCfg.openai_configs : []
+          newCfg.openai_configs.splice(i, 1)
+          await onSave(newCfg)
+        } catch (e) {
+          message.error('删除失败：' + (e?.message || e))
+        } finally {
+          deletingRef.current = null
+          setDeletingIdx(null)
+        }
+      },
+    })
   }
 
   const columns = [
     { title: '名称', dataIndex: 'name', ellipsis: true },
     { title: '模型', dataIndex: 'model' },
     { title: 'Base URL', dataIndex: 'base_url', ellipsis: true },
-    { title: '操作', width: 80, render: (_, r, i) => <Button danger size="small" icon={<DeleteOutlined />} onClick={() => del(i)} /> },
+    { title: '操作', width: 80, render: (_, r, i) => (
+      <Button danger size="small" icon={<DeleteOutlined />} loading={deletingIdx === i} disabled={deletingIdx !== null && deletingIdx !== i} onClick={() => del(i)} />
+    )},
   ]
 
   return (
     <div>
       <Space style={{ marginBottom: 16 }}>
-        <Button type="primary" icon={<PlusOutlined />} onClick={() => { form.resetFields(); setModalOpen(true) }}>添加模型</Button>
+        <Button type="primary" icon={<PlusOutlined />} disabled={deletingIdx !== null || saving} onClick={() => { form.resetFields(); setModalOpen(true) }}>添加模型</Button>
         <Text type="secondary">共 {cfgList.length} 个（辅助功能）</Text>
       </Space>
       <Table
@@ -487,17 +906,20 @@ function OpenAIPage({ config, onSave }) {
         locale={{ emptyText: '暂无模型配置' }}
       />
       <Card title="大模型 → A2A 对话" size="small">
-          <Paragraph type="secondary">先用当前模型生成内容，再通过 A2A message/send 发给目标 Agent</Paragraph>
-          <TextArea rows={3} placeholder="输入要发送的内容" style={{ marginBottom: 8 }} />
-          <Button type="primary" icon={<ThunderboltOutlined />}>发送</Button>
-        </Card>
-      <Modal title="新增大模型配置" open={modalOpen} onOk={save} onCancel={() => setModalOpen(false)} width={500} okText="添加" cancelText="取消">
+        <Alert
+          type="info"
+          showIcon
+          message="该功能暂未实现，仅支持保存模型配置"
+          description="当前版本暂不支持从大模型生成内容并发送给 A2A Agent，模型配置的新增、保存与删除不受影响。"
+        />
+      </Card>
+      <Modal title="新增大模型配置" open={modalOpen} onOk={save} onCancel={() => { if (!saving) setModalOpen(false) }} width={500} okText="添加" cancelText="取消" confirmLoading={saving}>
           <Form form={form} layout="vertical">
             <Form.Item name="base" label="Base URL" rules={[{ required: true, message: '请填写 Base URL' }]}><Input placeholder="https://api.openai.com/v1" /></Form.Item>
             <Form.Item name="key" label="API Key（支持 env:）"><Input placeholder="env:OPENAI_KEY" /></Form.Item>
             <Form.Item name="model" label="模型名"><Input placeholder="gpt-4o" /></Form.Item>
-            <Form.Item name="temp" label="temperature"><Input placeholder="0.7" /></Form.Item>
-            <Form.Item name="max" label="max_tokens（0 = 不传）"><Input placeholder="0" /></Form.Item>
+            <Form.Item name="temp" label="temperature" rules={[temperatureRule]} extra="留空默认 0.7；填 0 则保留 0"><Input placeholder="0.7" /></Form.Item>
+            <Form.Item name="max" label="max_tokens（0 = 不传）" rules={[maxTokensRule]}><Input placeholder="0" /></Form.Item>
           </Form>
         </Modal>
     </div>
@@ -512,16 +934,32 @@ function ConnectorPage() {
   const [spec, setSpec] = useState('workbuddy')
 
   const pickAndValidate = async () => {
+    if (loading) return
     setLoading(true)
+    setReport(null) // 清掉旧报告，后续失败时不会把旧结果误当本次校验结果
     try {
       const msg = await call('PickAndValidateConnector', spec)
-      if (!msg) { setLoading(false); return } // 用户取消
+      if (msg === '' || msg === undefined || msg === null) return // 用户取消
+      if (typeof msg !== 'string') {
+        message.error('校验失败：后端返回结果异常')
+        return
+      }
+      if (msg.trim() === '') return // 空白同样视为取消
+      if (msg.startsWith('ERROR:')) {
+        message.error(msg)
+        return
+      }
       const rep = await call('GetConnectorReport')
-      if (rep && typeof rep === 'object') setReport(rep)
-      if (rep?.ok) message.success('校验通过')
-      else if (rep) message.warning(`发现 ${rep.errors} 个阻断性问题`)
+      if (!isRecord(rep)) {
+        // null / 字符串（如 'ERROR: ...'）/ 数组都不是有效报告，不能沿用旧 report 报成功
+        message.error(typeof rep === 'string' && rep.startsWith('ERROR:') ? rep : '校验完成，但未能读取校验报告，请重试')
+        return
+      }
+      setReport(rep)
+      if (rep.ok) message.success('校验通过')
+      else message.warning(`发现 ${rep.errors ?? 0} 个阻断性问题`)
     } catch (e) {
-      message.error('校验失败: ' + e)
+      message.error('校验失败: ' + (e?.message || e))
     } finally {
       setLoading(false)
     }
@@ -555,7 +993,7 @@ function ConnectorPage() {
             <Text strong style={{ fontSize: 13 }}>规范类型：</Text>
             <Select
               value={spec}
-              onChange={setSpec}
+              onChange={(value) => { setSpec(value); setReport(null) }}
               style={{ width: 180 }}
               options={[
                 { value: 'workbuddy', label: 'WorkBuddy' },

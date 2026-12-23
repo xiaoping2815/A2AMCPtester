@@ -14,9 +14,16 @@ package main
 
 import (
 	"archive/zip"
+	"bytes"
 	"encoding/json"
+	"encoding/xml"
+	"errors"
 	"fmt"
+	"image"
+	_ "image/jpeg"
+	_ "image/png"
 	"io"
+	"net/url"
 	"path"
 	"regexp"
 	"sort"
@@ -90,6 +97,10 @@ type ConnectorReport struct {
 	ZipPath  string           `json:"zip_path"`
 	Warnings int              `json:"warnings"`
 	Errors   int              `json:"errors"`
+
+	// features 记录本次校验实际使用的规范特性，仅供版本兼容性检查使用。
+	// 每次校验独立持有，避免包级全局状态在并发/提前返回时互相污染。
+	features map[string]bool
 }
 
 // specRules 一套规范的全部差异规则，由各规范文件填充
@@ -133,31 +144,35 @@ func ValidateConnectorZip(zipPath string) *ConnectorReport {
 
 // ValidateConnectorZipWithSpec 按指定规范校验一个 Connector 包（zip）。
 func ValidateConnectorZipWithSpec(zipPath string, spec ConnectorSpec) *ConnectorReport {
-	rep := &ConnectorReport{ZipPath: zipPath, Scheme: "unknown", Spec: spec}
+	rep := &ConnectorReport{ZipPath: zipPath, Scheme: "unknown", Spec: spec, features: map[string]bool{}}
 
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
-		rep.add(LevelError, "ZIP-00", zipPath, "无法打开 zip 包", err.Error())
+		// ErrInsecurePath 时 archive/zip 仍会返回可用的 Reader，必须关闭；
+		// 这里继续用我们自己的路径安全校验给出更精确的 STRUCT-08 诊断。
+		if zr == nil || !errors.Is(err, zip.ErrInsecurePath) {
+			if zr != nil {
+				_ = zr.Close()
+			}
+			rep.add(LevelError, "ZIP-00", zipPath, "无法打开 zip 包", err.Error())
+			rep.finish()
+			return rep
+		}
+	}
+	if zr == nil {
+		rep.add(LevelError, "ZIP-00", zipPath, "无法打开 zip 包", "zip 读取器为空")
 		rep.finish()
 		return rep
 	}
 	defer zr.Close()
 
-	// 收集文件（忽略目录与系统垃圾）
-	files := map[string]*zip.File{}
-	for _, f := range zr.File {
-		name := strings.ReplaceAll(f.Name, "\\", "/")
-		if strings.HasSuffix(name, "/") {
-			continue
-		}
-		base := path.Base(name)
-		if base == ".DS_Store" || strings.HasPrefix(base, "._") {
-			continue
-		}
-		rep.Files = append(rep.Files, ConnectorFile{Path: name, Size: int64(f.UncompressedSize64)})
-		files[name] = f
-	}
+	// 先做聚合预算、路径安全与重复条目检查，再收集文件。
+	files, abort := inspectZipEntries(&zr.Reader, rep)
 	sort.Slice(rep.Files, func(i, j int) bool { return rep.Files[i].Path < rep.Files[j].Path })
+	if abort {
+		rep.finish()
+		return rep
+	}
 
 	// 解出根目录前缀：zip 可能带一层顶层目录
 	root := detectRoot(files)
@@ -219,13 +234,19 @@ func ValidateConnectorZipWithSpec(zipPath string, spec ConnectorSpec) *Connector
 	}
 
 	// 3.5 目录名必须等于 source（TA 规范）
-	if rules.DirMustEqualSource && root != "" && meta != nil {
+	if rules.DirMustEqualSource && meta != nil {
 		dirName := strings.TrimSuffix(root, "/")
 		src := stringVal(meta, "source")
 		if src != "" && dirName != src {
-			rep.add(LevelError, "STRUCT-07", root,
-				fmt.Sprintf("zip 顶层目录名 %q 与 source %q 不一致", dirName, src),
-				"规范要求提交目录名必须等于 source（如 "+src+"/）")
+			if dirName == "" {
+				rep.add(LevelError, "STRUCT-07", "zip 顶层目录",
+					fmt.Sprintf("zip 文件直接位于根目录，缺少与 source %q 一致的顶层目录", src),
+					"规范要求所有文件置于 "+src+"/ 目录下，且目录名必须等于 source")
+			} else {
+				rep.add(LevelError, "STRUCT-07", root,
+					fmt.Sprintf("zip 顶层目录名 %q 与 source %q 不一致", dirName, src),
+					"规范要求提交目录名必须等于 source（如 "+src+"/）")
+			}
 		}
 	}
 
@@ -317,34 +338,241 @@ func detectRoot(files map[string]*zip.File) string {
 	return first
 }
 
-func readZipFile(files map[string]*zip.File, name string) ([]byte, bool) {
+// ─── zip 预算 / 路径安全 / 读取状态 ────────────────────────────────────────
+
+const (
+	maxConnectorEntries    = 10000
+	maxConnectorTotalBytes = 256 << 20 // 声明解压总大小上限：256 MiB
+	maxConnectorFileBytes  = 8 << 20   // 单文件上限：8 MiB
+	maxConnectorRatio      = 200.0
+	ratioCheckMinBytes     = 1 << 20 // 总解压 > 1 MiB 才检查压缩比，避免误伤小文本包
+)
+
+type zipReadStatus int
+
+const (
+	zipReadOK zipReadStatus = iota
+	zipReadMissing
+	zipReadOpenError
+	zipReadReadError
+	zipReadTooLarge
+)
+
+func zipReadErrMessage(status zipReadStatus, err error) string {
+	switch status {
+	case zipReadMissing:
+		return "文件不存在"
+	case zipReadOpenError:
+		if err != nil {
+			return "打开条目失败：" + err.Error()
+		}
+		return "打开条目失败"
+	case zipReadReadError:
+		if err != nil {
+			return "读取条目失败：" + err.Error()
+		}
+		return "读取条目失败"
+	case zipReadTooLarge:
+		return fmt.Sprintf("文件解压后超过单文件上限 %d 字节", maxConnectorFileBytes)
+	default:
+		return ""
+	}
+}
+
+// readZipFile 读取单个条目，并区分缺失、打开/读取/CRC 失败与超限。
+// 超限使用 LimitReader(max+1) 判断，绝不静默截断后当作成功。
+func readZipFile(files map[string]*zip.File, name string) ([]byte, zipReadStatus, error) {
 	f, ok := files[name]
-	if !ok {
-		return nil, false
+	if !ok || f == nil {
+		return nil, zipReadMissing, nil
 	}
 	rc, err := f.Open()
 	if err != nil {
-		return nil, false
+		return nil, zipReadOpenError, err
 	}
-	defer rc.Close()
-	b, err := io.ReadAll(io.LimitReader(rc, 8<<20))
+	b, err := io.ReadAll(io.LimitReader(rc, maxConnectorFileBytes+1))
 	if err != nil {
-		return nil, false
+		_ = rc.Close()
+		return nil, zipReadReadError, err
 	}
-	return b, true
+	if err := rc.Close(); err != nil {
+		return nil, zipReadReadError, err
+	}
+	if int64(len(b)) > maxConnectorFileBytes {
+		return nil, zipReadTooLarge, nil
+	}
+	return b, zipReadOK, nil
+}
+
+// inspectZipEntries 在解压任何业务文件前完成声明大小、数量与压缩比预算，
+// 同时拒绝路径穿越/绝对路径/盘符/UNC/NUL/歧义路径与重复条目。
+// 返回 abort=true 表示预算超限或归档结构不安全，调用方应立即停止后续解压。
+func inspectZipEntries(zr *zip.Reader, rep *ConnectorReport) (map[string]*zip.File, bool) {
+	if len(zr.File) > maxConnectorEntries {
+		rep.add(LevelError, "ZIP-03", "zip",
+			fmt.Sprintf("zip 条目数 %d 超过上限 %d", len(zr.File), maxConnectorEntries),
+			"删除无关文件，或拆分为多个 Connector 提交")
+		return nil, true
+	}
+
+	var totalUncomp, totalComp uint64
+	for _, f := range zr.File {
+		u, c := f.UncompressedSize64, f.CompressedSize64
+		if u > maxConnectorFileBytes {
+			rep.add(LevelError, "ZIP-03", f.Name,
+				fmt.Sprintf("条目解压后声明大小 %d 字节超过单文件上限 %d 字节", u, maxConnectorFileBytes),
+				"移除超大文件，图标/文本配置不应超过 8 MiB")
+			return nil, true
+		}
+		if u > maxConnectorTotalBytes || totalUncomp > maxConnectorTotalBytes-u {
+			rep.add(LevelError, "ZIP-03", "zip",
+				fmt.Sprintf("zip 声明解压总大小超过上限 %d 字节", maxConnectorTotalBytes),
+				"移除无关的大文件或拆分为多个 Connector 提交")
+			return nil, true
+		}
+		totalUncomp += u
+		if totalComp > ^uint64(0)-c {
+			totalComp = ^uint64(0)
+		} else {
+			totalComp += c
+		}
+		if totalUncomp > ratioCheckMinBytes &&
+			(totalComp == 0 || float64(totalUncomp)/float64(totalComp) > maxConnectorRatio) {
+			rep.add(LevelError, "ZIP-03", "zip",
+				fmt.Sprintf("zip 压缩比异常（声明解压 %d 字节 / 压缩 %d 字节，超过 %.0f 倍）",
+					totalUncomp, totalComp, maxConnectorRatio),
+				"确认是否为正常文本包；异常高压缩比可能是 zip bomb")
+			return nil, true
+		}
+	}
+
+	files := map[string]*zip.File{}
+	seenExact := map[string]bool{}
+	seenFold := map[string]string{}
+	for _, f := range zr.File {
+		raw := f.Name
+		norm, reason := normalizeZipEntryPath(raw)
+		if reason != "" {
+			rep.add(LevelError, "STRUCT-08", raw,
+				"zip 条目路径不安全或存在歧义："+reason,
+				"仅使用规范化的相对路径，禁止绝对路径、盘符、UNC、NUL、空路径、点段或重复分隔符")
+			continue
+		}
+		if seenExact[norm] {
+			rep.add(LevelError, "STRUCT-08", norm,
+				"zip 中存在重复条目："+norm,
+				"删除重复文件（重复条目可能导致解压结果取决于工具实现）")
+			continue
+		}
+		seenExact[norm] = true
+		fold := strings.ToLower(norm)
+		if prev, ok := seenFold[fold]; ok && prev != norm {
+			rep.add(LevelError, "STRUCT-08", norm,
+				fmt.Sprintf("zip 条目仅大小写不同（%q 与 %q），在大小写不敏感文件系统上会产生覆盖歧义", prev, norm),
+				"统一文件/目录名大小写并删除重复条目")
+			continue
+		}
+		seenFold[fold] = norm
+
+		isDir := strings.HasSuffix(norm, "/")
+		if !isDir {
+			rep.Files = append(rep.Files, ConnectorFile{Path: norm, Size: int64(f.UncompressedSize64)})
+		}
+		base := path.Base(strings.TrimSuffix(norm, "/"))
+		if isDir || base == ".DS_Store" || strings.HasPrefix(base, "._") {
+			continue
+		}
+		files[norm] = f
+	}
+	return files, false
+}
+
+// normalizeZipEntryPath 先按原始条目名做危险检查，再将反斜杠归一为 "/"。
+// 普通 Windows 分隔符路径（如 taskflow\mcp.json）可以接受；越界路径一律拒绝。
+func normalizeZipEntryPath(raw string) (string, string) {
+	if raw == "" {
+		return "", "空路径"
+	}
+	if strings.ContainsRune(raw, 0) {
+		return "", "路径包含 NUL 字符"
+	}
+	if strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "\\") {
+		return "", "绝对路径或 UNC 路径"
+	}
+	if len(raw) >= 2 && raw[1] == ':' &&
+		((raw[0] >= 'a' && raw[0] <= 'z') || (raw[0] >= 'A' && raw[0] <= 'Z')) {
+		return "", "包含 Windows 盘符"
+	}
+	if strings.ContainsRune(raw, ':') {
+		return "", "路径包含冒号（盘符或 Windows 备用数据流）"
+	}
+	norm := strings.ReplaceAll(raw, "\\", "/")
+	if strings.HasPrefix(norm, "/") {
+		return "", "绝对路径或 UNC 路径"
+	}
+	isDir := strings.HasSuffix(norm, "/")
+	trimmed := strings.TrimSuffix(norm, "/")
+	if trimmed == "" {
+		return "", "空路径"
+	}
+	for _, seg := range strings.Split(trimmed, "/") {
+		switch seg {
+		case "":
+			return "", "包含空路径段（重复分隔符）"
+		case ".":
+			return "", "包含 . 路径段"
+		case "..":
+			return "", "包含 .. 路径穿越段"
+		}
+		for i := 0; i < len(seg); i++ {
+			if seg[i] < 0x20 {
+				return "", "路径包含控制字符"
+			}
+		}
+		if strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, " ") {
+			return "", "包含以点或空格结尾的路径段（Windows 会静默改写）"
+		}
+		base := strings.ToLower(seg)
+		if i := strings.IndexByte(base, '.'); i >= 0 {
+			base = base[:i]
+		}
+		switch base {
+		case "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5",
+			"com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4",
+			"lpt5", "lpt6", "lpt7", "lpt8", "lpt9":
+			return "", "包含 Windows 保留设备名"
+		}
+	}
+	if isDir {
+		return trimmed + "/", ""
+	}
+	return trimmed, ""
 }
 
 func readZipJSON(files map[string]*zip.File, name string, rep *ConnectorReport) map[string]interface{} {
-	raw, ok := readZipFile(files, name)
-	if !ok {
+	if files[name] == nil {
 		rep.add(LevelError, "STRUCT-01", name, "缺少 "+name, "Connector 包根目录必须包含 "+name)
 		return nil
 	}
-	var m map[string]interface{}
-	if err := json.Unmarshal(stripBOM(raw), &m); err != nil {
+	raw, status, rerr := readZipFile(files, name)
+	if status != zipReadOK {
 		rep.add(LevelError, "STRUCT-02", name,
-			name+" 不是合法 JSON",
+			name+" 存在但无法读取："+zipReadErrMessage(status, rerr),
+			"确认文件完整未损坏、未加密且不超过大小上限")
+		return nil
+	}
+	raw = stripBOM(raw)
+	var m map[string]interface{}
+	if err := json.Unmarshal(raw, &m); err != nil {
+		rep.add(LevelError, "STRUCT-02", name,
+			name+" 不是合法 JSON 对象",
 			"检查 JSON 语法："+err.Error())
+		return nil
+	}
+	if m == nil {
+		rep.add(LevelError, "STRUCT-02", name,
+			name+" 顶层必须为 JSON 对象，不能为 null",
+			"顶层使用 {...} 对象写法，不能是 null、数组或标量")
 		return nil
 	}
 	return m
@@ -438,6 +666,16 @@ func validateConnectorMeta(meta map[string]interface{}, rep *ConnectorReport, ru
 			}
 			if _, ok := v.(string); !ok {
 				rep.add(LevelError, "META-01", f, "字段 "+f+" 类型应为 string", "改为字符串类型")
+			}
+		}
+	}
+
+	// 这些字段允许省略，但只要存在就必须是字符串；不能把错误类型当作省略。
+	for _, f := range []string{"type", "auth_mode", "version"} {
+		if v, exists := meta[f]; exists {
+			if _, ok := v.(string); !ok {
+				rep.add(LevelError, "META-01", f,
+					"字段 "+f+" 类型应为 string", "改为字符串类型（内容可为空，但不能是数字/布尔/对象/数组/null）")
 			}
 		}
 	}
@@ -573,15 +811,6 @@ func validateConnectorMeta(meta map[string]interface{}, rep *ConnectorReport, ru
 		}
 	}
 
-	// TA 规范：server_auth 不属于本规范，出现即提示移除
-	if rep.Spec == SpecTA {
-		if _, exists := meta["server_auth"]; exists {
-			rep.add(LevelWarn, "META-11", "server_auth",
-				"server_auth 是 WorkBuddy 规范的字段，TA 规范不使用",
-				"TA 规范下 OAuth 由客户端内置 OAuth Manager 处理，无需声明 server_auth；如按 TA 提交请移除该字段")
-		}
-	}
-
 	return meta
 }
 
@@ -592,8 +821,19 @@ func validateMCPConfig(files map[string]*zip.File, rep *ConnectorReport, meta ma
 	if raw == nil {
 		return
 	}
-	servers := objVal(raw, "mcpServers")
-	if servers == nil || len(servers) == 0 {
+	serversRaw, serversExists := raw["mcpServers"]
+	if !serversExists {
+		rep.add(LevelError, "MCP-01", "mcpServers", "mcp.json 缺少 mcpServers 配置",
+			"按规范填写 mcpServers，且只能包含一个 Server")
+		return
+	}
+	servers, serversOK := serversRaw.(map[string]interface{})
+	if !serversOK {
+		rep.add(LevelError, "MCP-01", "mcpServers",
+			"mcpServers 类型应为对象", "改为 {\"server-name\": {...}} 对象结构，不能是数组/null/标量")
+		return
+	}
+	if len(servers) == 0 {
 		rep.add(LevelError, "MCP-01", "mcpServers", "mcp.json 缺少 mcpServers 配置",
 			"按规范填写 mcpServers，且只能包含一个 Server")
 		return
@@ -643,18 +883,140 @@ func validateMCPConfig(files map[string]*zip.File, rep *ConnectorReport, meta ma
 			}
 		}
 		if v, exists := cfg["args"]; exists {
-			if _, ok := v.([]interface{}); !ok {
-				rep.add(LevelError, "MCP-03", key+".args", "args 类型应为数组", "改为字符串数组")
+			arr, ok := v.([]interface{})
+			if !ok {
+				rep.add(LevelError, "MCP-03", key+".args", "args 类型应为字符串数组", "改为字符串数组")
+			} else {
+				for i, el := range arr {
+					if _, ok := el.(string); !ok {
+						rep.add(LevelError, "MCP-03", fmt.Sprintf("%s.args[%d]", key, i),
+							"args 数组元素类型应为 string", "改为字符串")
+					}
+				}
 			}
 		}
 		if v, exists := cfg["headers"]; exists {
-			if _, ok := v.(map[string]interface{}); !ok {
+			hm, ok := v.(map[string]interface{})
+			if !ok {
 				rep.add(LevelError, "MCP-03", key+".headers", "headers 类型应为对象", "改为键值对对象")
+			} else {
+				hks := make([]string, 0, len(hm))
+				for hk := range hm {
+					hks = append(hks, hk)
+				}
+				sort.Strings(hks)
+				for _, hk := range hks {
+					if _, ok := hm[hk].(string); !ok {
+						rep.add(LevelError, "MCP-03", key+".headers."+hk,
+							"headers 的值类型应为 string", "改为字符串值")
+					}
+				}
 			}
 		}
 		if v, exists := cfg["env"]; exists {
-			if _, ok := v.(map[string]interface{}); !ok {
+			em, ok := v.(map[string]interface{})
+			if !ok {
 				rep.add(LevelError, "MCP-03", key+".env", "env 类型应为对象", "改为键值对对象")
+			} else {
+				eks := make([]string, 0, len(em))
+				for ek := range em {
+					eks = append(eks, ek)
+				}
+				sort.Strings(eks)
+				for _, ek := range eks {
+					if _, ok := em[ek].(string); !ok {
+						rep.add(LevelError, "MCP-03", key+".env."+ek,
+							"env 的值类型应为 string", "改为字符串值")
+					}
+				}
+			}
+		}
+		if v, exists := cfg["runtime"]; exists {
+			rt, ok := v.(map[string]interface{})
+			if !ok {
+				rep.add(LevelError, "MCP-03", key+".runtime",
+					"runtime 类型应为对象", "按规范提供 runtime 对象，如 {\"type\":\"node\"}")
+			} else {
+				isMulti("mcp.runtime", rep)
+				rtRaw, rtExists := rt["type"]
+				if !rtExists {
+					rep.add(LevelError, "MCP-03", key+".runtime.type",
+						"runtime 缺少 type 字段", "填写 runtime.type: \"node\"")
+				} else if rtType, ok := rtRaw.(string); !ok {
+					rep.add(LevelError, "MCP-03", key+".runtime.type",
+						"runtime.type 类型应为 string", "改为字符串 \"node\"")
+				} else if rtType != "node" {
+					rep.add(LevelError, "MCP-03", key+".runtime.type",
+						fmt.Sprintf("runtime.type %q 非法", rtType), "MCP runtime.type 仅支持 \"node\"")
+				}
+				if rv, rvExists := rt["version"]; rvExists {
+					if _, ok := rv.(string); !ok {
+						rep.add(LevelError, "MCP-03", key+".runtime.version",
+							"runtime.version 类型应为 string", "改为 semver range 字符串，如 \">=18.0.0\"")
+					}
+				}
+			}
+		}
+		if v, exists := cfg["cwd"]; exists {
+			isMulti("mcp.cwd", rep)
+			if _, ok := v.(string); !ok {
+				rep.add(LevelError, "MCP-03", key+".cwd", "cwd 类型应为 string", "改为字符串路径")
+			}
+		}
+		if v, exists := cfg["disabledTools"]; exists {
+			isMulti("mcp.disabledTools", rep)
+			arr, ok := v.([]interface{})
+			if !ok {
+				rep.add(LevelError, "MCP-03", key+".disabledTools",
+					"disabledTools 类型应为字符串数组", "改为字符串数组")
+			} else {
+				for i, el := range arr {
+					if _, ok := el.(string); !ok {
+						rep.add(LevelError, "MCP-03", fmt.Sprintf("%s.disabledTools[%d]", key, i),
+							"disabledTools 数组元素类型应为 string", "改为字符串")
+					}
+				}
+			}
+		}
+		if v, exists := cfg["npmRegistry"]; exists {
+			if _, ok := v.(string); !ok {
+				rep.add(LevelError, "MCP-03", key+".npmRegistry", "npmRegistry 类型应为 string",
+					"改为 npm 镜像 URL 字符串")
+			}
+		}
+		if v, exists := cfg["npmRegistries"]; exists {
+			arr, ok := v.([]interface{})
+			if !ok {
+				rep.add(LevelError, "MCP-03", key+".npmRegistries",
+					"npmRegistries 类型应为字符串数组", "改为字符串数组")
+			} else {
+				for i, el := range arr {
+					if _, ok := el.(string); !ok {
+						rep.add(LevelError, "MCP-03", fmt.Sprintf("%s.npmRegistries[%d]", key, i),
+							"npmRegistries 数组元素类型应为 string", "改为字符串")
+					}
+				}
+			}
+		}
+		for _, objField := range []string{"staticEnv", "staticHeaders"} {
+			if v, exists := cfg[objField]; exists {
+				om, ok := v.(map[string]interface{})
+				if !ok {
+					rep.add(LevelError, "MCP-03", key+"."+objField,
+						objField+" 类型应为字符串键值对对象", "改为 {\"KEY\":\"value\"} 对象")
+				} else {
+					oks := make([]string, 0, len(om))
+					for k := range om {
+						oks = append(oks, k)
+					}
+					sort.Strings(oks)
+					for _, okKey := range oks {
+						if _, ok := om[okKey].(string); !ok {
+							rep.add(LevelError, "MCP-03", key+"."+objField+"."+okKey,
+								objField+" 的值类型应为 string", "改为字符串值")
+						}
+					}
+				}
 			}
 		}
 
@@ -683,12 +1045,12 @@ func validateMCPConfig(files map[string]*zip.File, rep *ConnectorReport, meta ma
 
 		// URL 协议格式（非空时校验）
 		if urlStr != "" {
-			if strings.HasPrefix(urlStr, "http://") {
+			if isHTTPURL(urlStr) {
 				rep.add(LevelError, "MCP-08", key+".url",
 					"远程 MCP 地址使用了 http://",
 					"生产环境必须使用 HTTPS（规范安全要求）")
 			} else if !strings.Contains(urlStr, "${") &&
-				!strings.HasPrefix(urlStr, "https://") {
+				!isHTTPSURL(urlStr) {
 				rep.add(LevelWarn, "MCP-08", key+".url",
 					"URL 既非 HTTPS 也未使用变量占位符",
 					"确认是否为本地调试地址；生产环境需 HTTPS")
@@ -779,19 +1141,34 @@ func validateTokenMode(files map[string]*zip.File, rep *ConnectorReport, mcpRaw 
 				keys[key] = true // 仅非空 key 参与占位符比对
 			}
 
-			// label 存在时校验类型
-			if v, exists := fd["label"]; exists {
-				if _, ok := v.(string); !ok {
-					rep.add(LevelWarn, "TOK-03", where+".label", "label 类型应为 string", "改为字符串")
+			// label 及所有多语言 label 字段（label_cn / label_zh / label_en ...）
+			// 存在时必须为字符串，并参与敏感字段判定。
+			labelParts := []string{key}
+			labelKeys := make([]string, 0, 4)
+			for lk := range fd {
+				if lk == "label" || strings.HasPrefix(lk, "label_") || strings.HasPrefix(lk, "label-") {
+					labelKeys = append(labelKeys, lk)
+				}
+			}
+			sort.Strings(labelKeys)
+			for _, lk := range labelKeys {
+				if s, ok := fd[lk].(string); ok {
+					labelParts = append(labelParts, s)
+				} else {
+					rep.add(LevelError, "TOK-03", where+"."+lk, lk+" 类型应为 string", "改为字符串")
 				}
 			}
 
 			// type 取值
-			if typ != "text" && typ != "password" {
-				if typ == "" {
-					rep.add(LevelError, "TOK-04", where+".type", "缺少 type 字段",
-						"必填，取值 \"text\" 或 \"password\"")
-				} else {
+			if v, exists := fd["type"]; !exists {
+				rep.add(LevelError, "TOK-04", where+".type", "缺少 type 字段",
+					"必填，取值 \"text\" 或 \"password\"")
+			} else if s, ok := v.(string); !ok {
+				rep.add(LevelError, "TOK-04", where+".type", "type 类型应为 string",
+					"改为 \"text\" 或 \"password\"")
+			} else {
+				typ = s
+				if typ != "text" && typ != "password" {
 					rep.add(LevelError, "TOK-04", where+".type",
 						fmt.Sprintf("type %q 非法", typ), "仅支持 \"text\" 或 \"password\"")
 				}
@@ -800,15 +1177,13 @@ func validateTokenMode(files map[string]*zip.File, rep *ConnectorReport, mcpRaw 
 			// required 存在时校验类型
 			if v, exists := fd["required"]; exists {
 				if _, ok := v.(bool); !ok {
-					rep.add(LevelWarn, "TOK-05", where+".required", "required 类型应为布尔值", "改为 true / false")
+					rep.add(LevelError, "TOK-05", where+".required", "required 类型应为布尔值", "改为 true / false")
 				}
 			}
 
 			// 敏感字段应为 password（安全要求，属格式规则）
 			if typ == "text" {
-				lower := strings.ToLower(key + " " + stringVal(fd, "label"))
-				if strings.Contains(lower, "token") || strings.Contains(lower, "secret") ||
-					strings.Contains(lower, "password") || strings.Contains(lower, "key") {
+				if tokenFieldLooksSensitive(strings.Join(labelParts, " ")) {
 					rep.add(LevelError, "TOK-06", where+".type",
 						fmt.Sprintf("疑似敏感字段 %q 使用了 text 类型", key),
 						"敏感凭证必须使用 \"password\" 类型（规范安全要求）")
@@ -855,30 +1230,78 @@ func validateTokenMode(files map[string]*zip.File, rep *ConnectorReport, mcpRaw 
 	}
 }
 
+// tokenFieldLooksSensitive 覆盖英文 key/label 与中文多语言标签中的敏感词。
+func tokenFieldLooksSensitive(s string) bool {
+	low := strings.ToLower(s)
+	enWords := []string{
+		"token", "secret", "password", "passwd", "pwd", "credential",
+		"private key", "private_key", "privatekey",
+		"access key", "access_key", "accesskey",
+		"api key", "api_key", "apikey",
+		"auth key", "auth_key", "authkey",
+		"signing key", "signing_key", "encryption key", "encryption_key",
+		"session key", "session_key", "bearer", "key",
+	}
+	for _, w := range enWords {
+		if strings.Contains(low, w) {
+			return true
+		}
+	}
+	for _, w := range []string{
+		"令牌", "密钥", "秘钥", "密码", "凭证", "凭据", "私钥",
+		"访问码", "口令", "授权码", "鉴权码", "安全码",
+	} {
+		if strings.Contains(s, w) {
+			return true
+		}
+	}
+	return false
+}
+
 // ─── 4. server_auth ───────────────────────────────────────────────────────
 
 func validateServerAuth(meta map[string]interface{}, rep *ConnectorReport, mcpRaw map[string]interface{}) {
-	sa := objVal(meta, "server_auth")
-	if sa == nil {
+	saRaw, saExists := meta["server_auth"]
+	if !saExists {
 		rep.add(LevelError, "SA-01", "server_auth",
 			"auth_mode 为 server-side 但缺少 server_auth 配置",
 			"在 connector-meta.json 提供 server_auth 字段")
 		return
 	}
-	authType := stringVal(sa, "auth_type")
+	sa, ok := saRaw.(map[string]interface{})
+	if !ok {
+		rep.add(LevelError, "SA-01", "server_auth",
+			"server_auth 类型应为对象", "改为 {\"auth_type\":...,\"data\":{...}} 对象")
+		return
+	}
+	authTypeRaw, authTypeExists := sa["auth_type"]
+	if !authTypeExists {
+		rep.add(LevelError, "SA-02", "server_auth.auth_type", "缺少 auth_type 字段",
+			"动态注册填 \"mcp_oauth\"，预注册填 \"oauth2_code\"")
+		return
+	}
+	authType, ok := authTypeRaw.(string)
+	if !ok {
+		rep.add(LevelError, "SA-02", "server_auth.auth_type",
+			"auth_type 类型应为 string", "动态注册填 \"mcp_oauth\"，预注册填 \"oauth2_code\"")
+		return
+	}
 	if authType != "mcp_oauth" && authType != "oauth2_code" {
-		msg := fmt.Sprintf("auth_type %q 非法", authType)
-		if authType == "" {
-			msg = "缺少 auth_type 字段"
-		}
-		rep.add(LevelError, "SA-02", "server_auth.auth_type", msg,
+		rep.add(LevelError, "SA-02", "server_auth.auth_type",
+			fmt.Sprintf("auth_type %q 非法", authType),
 			"动态注册填 \"mcp_oauth\"，预注册填 \"oauth2_code\"")
 		return
 	}
 
-	data := objVal(sa, "data")
-	if data == nil {
+	dataRaw, dataExists := sa["data"]
+	if !dataExists {
 		rep.add(LevelError, "SA-03", "server_auth.data", "缺少 data 字段", "按规范填写 data 对象，内容可为空")
+		return
+	}
+	data, ok := dataRaw.(map[string]interface{})
+	if !ok {
+		rep.add(LevelError, "SA-03", "server_auth.data", "data 类型应为对象",
+			"按规范填写 data 对象，内容可为空")
 		return
 	}
 
@@ -891,19 +1314,32 @@ func validateServerAuth(meta map[string]interface{}, rep *ConnectorReport, mcpRa
 	}
 
 	if authType == "mcp_oauth" {
-		mo := objVal(data, "mcp_oauth")
-		if mo == nil {
+		moRaw, moExists := data["mcp_oauth"]
+		if !moExists {
 			rep.add(LevelError, "SA-05", "server_auth.data.mcp_oauth",
 				"mcp_oauth 模式缺少 data.mcp_oauth 字段", "补充 mcp_oauth 对象，内容可为空")
 			return
 		}
-		su := stringVal(mo, "server_url")
-		if _, exists := mo["server_url"]; !exists {
+		mo, ok := moRaw.(map[string]interface{})
+		if !ok {
+			rep.add(LevelError, "SA-05", "server_auth.data.mcp_oauth",
+				"data.mcp_oauth 类型应为对象", "补充 mcp_oauth 对象，内容可为空")
+			return
+		}
+		suRaw, suExists := mo["server_url"]
+		su := ""
+		if !suExists {
 			rep.add(LevelError, "SA-05", "server_auth.data.mcp_oauth.server_url",
 				"缺少 server_url 字段", "补充 server_url 字段，内容可为空")
-		} else if strings.HasPrefix(su, "http://") {
-			rep.add(LevelError, "SA-06", "server_auth.data.mcp_oauth.server_url",
-				"server_url 使用了 http://", "所有 OAuth 端点强制 HTTPS")
+		} else if s, ok := suRaw.(string); !ok {
+			rep.add(LevelError, "SA-05", "server_auth.data.mcp_oauth.server_url",
+				"server_url 类型应为 string", "改为字符串，内容可为空")
+		} else {
+			su = s
+			if isHTTPURL(su) {
+				rep.add(LevelError, "SA-06", "server_auth.data.mcp_oauth.server_url",
+					"server_url 使用了 http://", "所有 OAuth 端点强制 HTTPS")
+			}
 		}
 		// 与 mcp.json 的 url 一致性
 		if mcpRaw != nil {
@@ -927,46 +1363,82 @@ func validateServerAuth(meta map[string]interface{}, rep *ConnectorReport, mcpRa
 			}
 		}
 	} else {
-		o2 := objVal(data, "oauth2")
-		if o2 == nil {
+		o2Raw, o2Exists := data["oauth2"]
+		if !o2Exists {
 			rep.add(LevelError, "SA-09", "server_auth.data.oauth2",
 				"oauth2_code 模式缺少 data.oauth2 字段", "补充 oauth2 对象，内容可为空")
 			return
 		}
+		o2, ok := o2Raw.(map[string]interface{})
+		if !ok {
+			rep.add(LevelError, "SA-09", "server_auth.data.oauth2",
+				"data.oauth2 类型应为对象", "补充 oauth2 对象，内容可为空")
+			return
+		}
 		// 只校验字段是否声明（内容允许为空）
 		for _, f := range []string{"client_id", "client_secret", "auth_url", "token_url"} {
-			if _, exists := o2[f]; !exists {
+			v, exists := o2[f]
+			if !exists {
 				rep.add(LevelError, "SA-09", "server_auth.data.oauth2."+f,
 					"oauth2 缺少字段 "+f, "补充该字段，内容可为空")
+				continue
 			}
-		}
-		// 端点协议格式（非空时校验）
-		for _, f := range []string{"auth_url", "token_url"} {
-			if u := stringVal(o2, f); strings.HasPrefix(u, "http://") {
+			s, ok := v.(string)
+			if !ok {
+				rep.add(LevelError, "SA-09", "server_auth.data.oauth2."+f,
+					f+" 类型应为 string", "改为字符串，内容可为空")
+				continue
+			}
+			if (f == "auth_url" || f == "token_url") && isHTTPURL(s) {
 				rep.add(LevelError, "SA-10", "server_auth.data.oauth2."+f,
 					f+" 使用了 http://", "授权端点强制 HTTPS")
 			}
 		}
 		// provider_config：预注册必需
-		pc := objVal(data, "provider_config")
-		if pc == nil {
+		pcRaw, pcExists := data["provider_config"]
+		if !pcExists {
 			rep.add(LevelError, "SA-11", "server_auth.data.provider_config",
 				"缺少 provider_config 字段", "预注册模式需提供该对象，内容可为空")
 		} else {
+			pc, ok := pcRaw.(map[string]interface{})
+			if !ok {
+				rep.add(LevelError, "SA-11", "server_auth.data.provider_config",
+					"provider_config 类型应为对象", "按规范提供 provider_config 对象")
+				return
+			}
 			for _, f := range []string{"auth_type", "authorize_url", "token_endpoint"} {
-				if _, exists := pc[f]; !exists {
+				v, exists := pc[f]
+				if !exists {
 					rep.add(LevelError, "SA-11", "server_auth.data.provider_config."+f,
 						"provider_config 缺少字段 "+f, "补充该字段，内容可为空")
+					continue
+				}
+				if _, ok := v.(string); !ok {
+					rep.add(LevelError, "SA-11", "server_auth.data.provider_config."+f,
+						f+" 类型应为 string", "改为字符串，内容可为空")
+				} else if (f == "authorize_url" || f == "token_endpoint") && isHTTPURL(v.(string)) {
+					rep.add(LevelError, "SA-10", "server_auth.data.provider_config."+f,
+						f+" 使用了 http://", "所有 OAuth 端点强制 HTTPS")
 				}
 			}
 			// 枚举取值校验
-			if m := stringVal(pc, "token_auth_method"); m != "" && m != "body" && m != "basic_auth" {
-				rep.add(LevelError, "SA-12", "server_auth.data.provider_config.token_auth_method",
-					fmt.Sprintf("token_auth_method %q 非法", m), "仅支持 \"body\" 或 \"basic_auth\"")
+			if v, exists := pc["token_auth_method"]; exists {
+				if m, ok := v.(string); !ok {
+					rep.add(LevelError, "SA-12", "server_auth.data.provider_config.token_auth_method",
+						"token_auth_method 类型应为 string", "仅支持 \"body\" 或 \"basic_auth\"")
+				} else if m != "" && m != "body" && m != "basic_auth" {
+					rep.add(LevelError, "SA-12", "server_auth.data.provider_config.token_auth_method",
+						fmt.Sprintf("token_auth_method %q 非法", m), "仅支持 \"body\" 或 \"basic_auth\"")
+				}
 			}
-			if m := stringVal(pc, "refresh_auth_method"); m != "" && m != "body" && m != "basic_auth" {
-				rep.add(LevelError, "SA-12", "server_auth.data.provider_config.refresh_auth_method",
-					fmt.Sprintf("refresh_auth_method %q 非法", m), "仅支持 \"body\" 或 \"basic_auth\"")
+			if v, exists := pc["refresh_auth_method"]; exists {
+				if m, ok := v.(string); !ok {
+					rep.add(LevelError, "SA-12", "server_auth.data.provider_config.refresh_auth_method",
+						"refresh_auth_method 类型应为 string", "仅支持 \"body\" 或 \"basic_auth\"")
+				} else if m != "" && m != "body" && m != "basic_auth" {
+					rep.add(LevelError, "SA-12", "server_auth.data.provider_config.refresh_auth_method",
+						fmt.Sprintf("refresh_auth_method %q 非法", m), "仅支持 \"body\" 或 \"basic_auth\"")
+				}
 			}
 		}
 	}
@@ -981,6 +1453,7 @@ func validateCLIConfig(files map[string]*zip.File, rep *ConnectorReport, meta ma
 	if raw == nil {
 		return
 	}
+	isMulti("cli.type", rep)
 
 	// 必须声明 type: cli
 	if t := stringVal(meta, "type"); t != "cli" {
@@ -993,76 +1466,94 @@ func validateCLIConfig(files map[string]*zip.File, rep *ConnectorReport, meta ma
 	checkPlatformCommands(raw, "init", "CLI-02", true, rep)
 	checkPlatformCommands(raw, "status", "CLI-03", true, rep)
 	checkPlatformCommands(raw, "unAuth", "CLI-04", true, rep)
+	if _, ok := raw["unAuth"].(map[string]interface{}); ok {
+		isMulti("cli.unAuth", rep)
+	}
 
 	// auth：可选，可为对象或数组（多步）；只校验结构
-	switch a := raw["auth"].(type) {
-	case map[string]interface{}:
-		for _, p := range platforms {
-			v, exists := a[p]
-			if !exists {
-				rep.add(LevelError, "CLI-05", "auth."+p, "auth 缺少平台字段 "+p,
-					"补充该平台字段，内容可为空（无认证需求可省略整个 auth）")
-				continue
-			}
-			if _, ok := v.(string); !ok {
-				rep.add(LevelError, "CLI-05", "auth."+p, "auth."+p+" 类型应为 string", "改为字符串")
-			}
-		}
-	case []interface{}:
-		if len(a) == 0 {
-			rep.add(LevelWarn, "CLI-05", "auth", "auth 数组为空", "移除该字段或补充步骤")
-		}
-		for i, st := range a {
-			step, ok := st.(map[string]interface{})
-			if !ok {
-				rep.add(LevelError, "CLI-05", fmt.Sprintf("auth[%d]", i), "数组元素应为对象", "按规范提供命令对象")
-				continue
-			}
-			cmdObj := objVal(step, "command")
-			if cmdObj == nil {
-				rep.add(LevelError, "CLI-05", fmt.Sprintf("auth[%d].command", i),
-					"多步认证缺少 command", "按规范提供 command 平台命令对象")
-				continue
-			}
+	if authRaw, authExists := raw["auth"]; authExists {
+		switch a := authRaw.(type) {
+		case map[string]interface{}:
 			for _, p := range platforms {
-				v, exists := cmdObj[p]
+				v, exists := a[p]
 				if !exists {
-					rep.add(LevelError, "CLI-05", fmt.Sprintf("auth[%d].command.%s", i, p),
-						"多步认证缺少平台字段 "+p, "补充该平台字段，内容可为空")
+					rep.add(LevelError, "CLI-05", "auth."+p, "auth 缺少平台字段 "+p,
+						"补充该平台字段，内容可为空（无认证需求可省略整个 auth）")
 					continue
 				}
 				if _, ok := v.(string); !ok {
-					rep.add(LevelError, "CLI-05", fmt.Sprintf("auth[%d].command.%s", i, p),
-						"类型应为 string", "改为字符串")
+					rep.add(LevelError, "CLI-05", "auth."+p, "auth."+p+" 类型应为 string", "改为字符串")
 				}
 			}
-			// skipIf 存在时校验类型
-			if v, exists := step["skipIf"]; exists {
-				if _, ok := v.(map[string]interface{}); !ok {
-					rep.add(LevelError, "CLI-05", fmt.Sprintf("auth[%d].skipIf", i),
-						"skipIf 类型应为对象", "改为 {darwin,linux,win32} 形式")
+		case []interface{}:
+			if len(a) == 0 {
+				rep.add(LevelWarn, "CLI-05", "auth", "auth 数组为空", "移除该字段或补充步骤")
+			}
+			for i, st := range a {
+				step, ok := st.(map[string]interface{})
+				if !ok {
+					rep.add(LevelError, "CLI-05", fmt.Sprintf("auth[%d]", i), "数组元素应为对象", "按规范提供命令对象")
+					continue
+				}
+				cmdRaw, cmdExists := step["command"]
+				if !cmdExists {
+					rep.add(LevelError, "CLI-05", fmt.Sprintf("auth[%d].command", i),
+						"多步认证缺少 command", "按规范提供 command 平台命令对象")
+					continue
+				}
+				cmdObj, ok := cmdRaw.(map[string]interface{})
+				if !ok {
+					rep.add(LevelError, "CLI-05", fmt.Sprintf("auth[%d].command", i),
+						"command 类型应为对象", "按规范提供 {darwin,linux,win32} 平台命令对象")
+					continue
+				}
+				for _, p := range platforms {
+					v, exists := cmdObj[p]
+					if !exists {
+						rep.add(LevelError, "CLI-05", fmt.Sprintf("auth[%d].command.%s", i, p),
+							"多步认证缺少平台字段 "+p, "补充该平台字段，内容可为空")
+						continue
+					}
+					if _, ok := v.(string); !ok {
+						rep.add(LevelError, "CLI-05", fmt.Sprintf("auth[%d].command.%s", i, p),
+							"类型应为 string", "改为字符串")
+					}
+				}
+				// skipIf 存在时校验类型
+				if v, exists := step["skipIf"]; exists {
+					if _, ok := v.(map[string]interface{}); !ok {
+						rep.add(LevelError, "CLI-05", fmt.Sprintf("auth[%d].skipIf", i),
+							"skipIf 类型应为对象", "改为 {darwin,linux,win32} 形式")
+					}
 				}
 			}
+			isMulti("cli.authMultiStep", rep)
+		default:
+			rep.add(LevelError, "CLI-05", "auth", "auth 必须是平台命令对象或数组", "检查 cli.json 结构")
 		}
-		isMulti("cli.authMultiStep", rep)
-	case nil:
-		// 无 auth：合法（无需认证）
-	default:
-		rep.add(LevelError, "CLI-05", "auth", "auth 必须是平台命令对象或数组", "检查 cli.json 结构")
 	}
 
 	// statusMatch / statusMatchJson 互斥
-	sm := stringVal(raw, "statusMatch")
-	if raw["statusMatchJson"] != nil {
-		if objVal(raw, "statusMatchJson") == nil {
+	sm := ""
+	if v, exists := raw["statusMatch"]; exists {
+		s, ok := v.(string)
+		if !ok {
+			rep.add(LevelError, "CLI-07", "statusMatch", "statusMatch 类型应为 string", "改为字符串正则")
+		} else {
+			sm = s
+		}
+	}
+	if smjRaw, smjExists := raw["statusMatchJson"]; smjExists {
+		if _, ok := smjRaw.(map[string]interface{}); !ok {
 			rep.add(LevelError, "CLI-06", "statusMatchJson", "statusMatchJson 必须是对象",
 				"格式如 {\"status\":\"ok\"}")
+		} else {
+			isMulti("cli.statusMatchJson", rep)
 		}
 		if sm != "" {
 			rep.add(LevelError, "CLI-06", "statusMatch",
 				"statusMatch 与 statusMatchJson 不能同时配置", "二者互斥，保留一个")
 		}
-		isMulti("cli.statusMatchJson", rep)
 	}
 
 	// statusMatch 正则合法性
@@ -1074,50 +1565,110 @@ func validateCLIConfig(files map[string]*zip.File, rep *ConnectorReport, meta ma
 	}
 
 	// authQrModal 与 authDeviceFlow 互斥
-	if b, ok := raw["authQrModal"].(bool); ok && b {
-		if objVal(raw, "authDeviceFlow") != nil {
-			rep.add(LevelError, "CLI-08", "authQrModal",
-				"authQrModal 与 authDeviceFlow 互斥", "二者只能选一个")
+	_, authDeviceExists := raw["authDeviceFlow"]
+	if qrRaw, qrExists := raw["authQrModal"]; qrExists {
+		if b, ok := qrRaw.(bool); !ok {
+			rep.add(LevelError, "CLI-08", "authQrModal", "authQrModal 类型应为布尔值", "改为 true / false")
+		} else {
+			isMulti("cli.authQrModal", rep)
+			if b && authDeviceExists {
+				rep.add(LevelError, "CLI-08", "authQrModal",
+					"authQrModal 与 authDeviceFlow 互斥", "二者只能选一个")
+			}
+		}
+	}
+
+	// 可选布尔字段：authSuppressBrowser / authWaitForExit
+	for _, f := range []string{"authSuppressBrowser", "authWaitForExit"} {
+		if v, exists := raw[f]; exists {
+			isMulti("cli."+f, rep)
+			if _, ok := v.(bool); !ok {
+				rep.add(LevelError, "CLI-15", f, f+" 类型应为布尔值", "改为 true / false")
+			}
 		}
 	}
 
 	// authDeviceFlow 校验
-	if df := objVal(raw, "authDeviceFlow"); df != nil {
-		isMulti("cli.authDeviceFlow", rep)
-		uri := stringVal(df, "uriPattern")
-		if uri == "" {
-			rep.add(LevelError, "CLI-09", "authDeviceFlow.uriPattern",
-				"缺少 uriPattern", "提供从 stdout 提取 verification URL 的正则")
-		} else if _, err := regexp.Compile(uri); err != nil {
-			rep.add(LevelError, "CLI-09", "authDeviceFlow.uriPattern",
-				"uriPattern 不是合法正则", err.Error())
-		}
-		if cp := stringVal(df, "codePattern"); cp != "" {
-			if _, err := regexp.Compile(cp); err != nil {
-				rep.add(LevelError, "CLI-09", "authDeviceFlow.codePattern",
-					"codePattern 不是合法正则", err.Error())
+	if dfRaw, exists := raw["authDeviceFlow"]; exists {
+		df, ok := dfRaw.(map[string]interface{})
+		if !ok {
+			rep.add(LevelError, "CLI-09", "authDeviceFlow", "authDeviceFlow 类型应为对象",
+				"改为 {\"uriPattern\":...} 对象")
+		} else {
+			isMulti("cli.authDeviceFlow", rep)
+			uriRaw, uriExists := df["uriPattern"]
+			if !uriExists {
+				rep.add(LevelError, "CLI-09", "authDeviceFlow.uriPattern",
+					"缺少 uriPattern", "提供从 stdout 提取 verification URL 的正则")
+			} else if uri, ok := uriRaw.(string); !ok {
+				rep.add(LevelError, "CLI-09", "authDeviceFlow.uriPattern",
+					"uriPattern 类型应为 string", "改为正则字符串")
+			} else if uri == "" {
+				rep.add(LevelError, "CLI-09", "authDeviceFlow.uriPattern",
+					"缺少 uriPattern", "提供从 stdout 提取 verification URL 的正则")
+			} else if _, err := regexp.Compile(uri); err != nil {
+				rep.add(LevelError, "CLI-09", "authDeviceFlow.uriPattern",
+					"uriPattern 不是合法正则", err.Error())
+			}
+			if cpRaw, cpExists := df["codePattern"]; cpExists {
+				if cp, ok := cpRaw.(string); !ok {
+					rep.add(LevelError, "CLI-09", "authDeviceFlow.codePattern",
+						"codePattern 类型应为 string", "改为正则字符串")
+				} else if cp != "" {
+					if _, err := regexp.Compile(cp); err != nil {
+						rep.add(LevelError, "CLI-09", "authDeviceFlow.codePattern",
+							"codePattern 不是合法正则", err.Error())
+					}
+				}
 			}
 		}
 	}
 
 	// runtime 校验
-	if rt := objVal(raw, "runtime"); rt != nil {
-		isMulti("cli.runtime", rep)
-		t := stringVal(rt, "type")
-		if t != "node" && t != "python" {
-			rep.add(LevelError, "CLI-10", "runtime.type",
-				fmt.Sprintf("runtime.type %q 非法", t), "仅支持 \"node\" 或 \"python\"")
-		}
-		if t == "python" {
-			isMulti("cli.python", rep)
+	if rtRaw, exists := raw["runtime"]; exists {
+		rt, ok := rtRaw.(map[string]interface{})
+		if !ok {
+			rep.add(LevelError, "CLI-10", "runtime", "runtime 类型应为对象",
+				"改为 {\"type\":\"node\"} 或 {\"type\":\"python\"}")
+		} else {
+			isMulti("cli.runtime", rep)
+			tRaw, tExists := rt["type"]
+			if !tExists {
+				rep.add(LevelError, "CLI-10", "runtime.type", "runtime 缺少 type 字段",
+					"仅支持 \"node\" 或 \"python\"")
+			} else if _, ok := tRaw.(string); !ok {
+				rep.add(LevelError, "CLI-10", "runtime.type", "runtime.type 类型应为 string",
+					"仅支持 \"node\" 或 \"python\"")
+			} else {
+				t := tRaw.(string)
+				if t != "node" && t != "python" {
+					rep.add(LevelError, "CLI-10", "runtime.type",
+						fmt.Sprintf("runtime.type %q 非法", t), "仅支持 \"node\" 或 \"python\"")
+				} else if t == "python" {
+					isMulti("cli.python", rep)
+				}
+			}
 		}
 	}
 
 	// env 校验（不应硬编码客户端目录）
-	if env := objVal(raw, "env"); env != nil {
-		isMulti("cli.env", rep)
-		for k, v := range env {
-			if s, ok := v.(string); ok {
+	if envRaw, exists := raw["env"]; exists {
+		env, ok := envRaw.(map[string]interface{})
+		if !ok {
+			rep.add(LevelError, "CLI-11", "env", "env 类型应为对象", "改为键值对对象，值为字符串")
+		} else {
+			isMulti("cli.env", rep)
+			eks := make([]string, 0, len(env))
+			for k := range env {
+				eks = append(eks, k)
+			}
+			sort.Strings(eks)
+			for _, k := range eks {
+				s, ok := env[k].(string)
+				if !ok {
+					rep.add(LevelError, "CLI-11", "env."+k, "env."+k+" 类型应为 string", "改为字符串")
+					continue
+				}
 				if strings.Contains(s, ".workbuddy") || strings.Contains(s, ".codebuddy") {
 					rep.add(LevelError, "CLI-11", "env."+k,
 						"env 中硬编码了 WorkBuddy 客户端目录",
@@ -1128,38 +1679,60 @@ func validateCLIConfig(files map[string]*zip.File, rep *ConnectorReport, meta ma
 	}
 
 	// versionCheck 校验（只校验结构）
-	if vc := objVal(raw, "versionCheck"); vc != nil {
-		isMulti("cli.versionCheck", rep)
-		cmd := objVal(vc, "command")
-		if cmd == nil {
-			rep.add(LevelError, "CLI-12", "versionCheck.command", "缺少 command 字段", "提供 command 对象，内容可为空")
+	if vcRaw, exists := raw["versionCheck"]; exists {
+		vc, ok := vcRaw.(map[string]interface{})
+		if !ok {
+			rep.add(LevelError, "CLI-12", "versionCheck", "versionCheck 类型应为对象",
+				"改为 {\"command\":{...},\"minVersion\":...} 对象")
 		} else {
-			for _, p := range platforms {
-				v, exists := cmd[p]
-				if !exists {
-					rep.add(LevelError, "CLI-12", "versionCheck.command."+p, "缺少平台字段 "+p,
-						"补充该字段，内容可为空")
-					continue
-				}
-				if _, ok := v.(string); !ok {
-					rep.add(LevelError, "CLI-12", "versionCheck.command."+p, "类型应为 string", "改为字符串")
+			isMulti("cli.versionCheck", rep)
+			cmdRaw, cmdExists := vc["command"]
+			if !cmdExists {
+				rep.add(LevelError, "CLI-12", "versionCheck.command", "缺少 command 字段",
+					"提供 command 对象，内容可为空")
+			} else if cmd, ok := cmdRaw.(map[string]interface{}); !ok {
+				rep.add(LevelError, "CLI-12", "versionCheck.command", "command 类型应为对象",
+					"提供 {darwin,linux,win32} 平台命令对象")
+			} else {
+				for _, p := range platforms {
+					v, exists := cmd[p]
+					if !exists {
+						rep.add(LevelError, "CLI-12", "versionCheck.command."+p, "缺少平台字段 "+p,
+							"补充该字段，内容可为空")
+						continue
+					}
+					if _, ok := v.(string); !ok {
+						rep.add(LevelError, "CLI-12", "versionCheck.command."+p, "类型应为 string", "改为字符串")
+					}
 				}
 			}
-		}
-		if _, exists := vc["minVersion"]; !exists {
-			rep.add(LevelError, "CLI-12", "versionCheck.minVersion", "缺少 minVersion 字段",
-				"补充该字段，内容可为空")
-		}
-		if vp := stringVal(vc, "versionPattern"); vp != "" {
-			if _, err := regexp.Compile(vp); err != nil {
-				rep.add(LevelError, "CLI-12", "versionCheck.versionPattern", "versionPattern 不是合法正则", err.Error())
+			if mvRaw, mvExists := vc["minVersion"]; !mvExists {
+				rep.add(LevelError, "CLI-12", "versionCheck.minVersion", "缺少 minVersion 字段",
+					"补充该字段，内容可为空")
+			} else if _, ok := mvRaw.(string); !ok {
+				rep.add(LevelError, "CLI-12", "versionCheck.minVersion", "minVersion 类型应为 string",
+					"改为版本字符串，内容可为空")
+			}
+			if vpRaw, vpExists := vc["versionPattern"]; vpExists {
+				if vp, ok := vpRaw.(string); !ok {
+					rep.add(LevelError, "CLI-12", "versionCheck.versionPattern",
+						"versionPattern 类型应为 string", "改为正则字符串")
+				} else if vp != "" {
+					if _, err := regexp.Compile(vp); err != nil {
+						rep.add(LevelError, "CLI-12", "versionCheck.versionPattern",
+							"versionPattern 不是合法正则", err.Error())
+					}
+				}
 			}
 		}
 	}
 
 	// authUrlDomain 域名格式
-	if d := stringVal(raw, "authUrlDomain"); d != "" {
-		if strings.HasPrefix(d, "http://") || strings.HasPrefix(d, "https://") {
+	if dRaw, exists := raw["authUrlDomain"]; exists {
+		d, ok := dRaw.(string)
+		if !ok {
+			rep.add(LevelError, "CLI-13", "authUrlDomain", "authUrlDomain 类型应为 string", "改为域名字符串")
+		} else if startsHTTPOrHTTPS(d) {
 			rep.add(LevelWarn, "CLI-13", "authUrlDomain",
 				"authUrlDomain 应只填域名，不含协议",
 				"改为如 \"meeting.tencent.com\"")
@@ -1167,11 +1740,23 @@ func validateCLIConfig(files map[string]*zip.File, rep *ConnectorReport, meta ma
 	}
 
 	// npmRegistry 仅在 node runtime 下生效
-	if (stringVal(raw, "npmRegistry") != "" || raw["npmRegistries"] != nil) && objVal(raw, "runtime") == nil {
-		isMulti("cli.runtime", rep)
-		rep.add(LevelWarn, "CLI-14", "npmRegistry",
-			"配置了 npm 镜像但未声明 runtime",
-			"npmRegistry / npmRegistries 仅在 runtime.type=\"node\" 时生效")
+	npmConfigured := false
+	if v, exists := raw["npmRegistry"]; exists {
+		if s, ok := v.(string); !ok {
+			rep.add(LevelError, "CLI-14", "npmRegistry", "npmRegistry 类型应为 string", "改为镜像 URL 字符串")
+		} else if s != "" {
+			npmConfigured = true
+		}
+	}
+	if v, exists := raw["npmRegistries"]; exists && v != nil {
+		npmConfigured = true
+	}
+	if npmConfigured {
+		if _, runtimeExists := raw["runtime"]; !runtimeExists {
+			rep.add(LevelWarn, "CLI-14", "npmRegistry",
+				"配置了 npm 镜像但未声明 runtime",
+				"npmRegistry / npmRegistries 仅在 runtime.type=\"node\" 时生效")
+		}
 	}
 }
 
@@ -1204,10 +1789,17 @@ func checkPlatformCommands(cfg map[string]interface{}, field, rule string, requi
 	}
 }
 
-// 记录使用的特性，用于版本兼容性检查
-var usedFeatures = map[string]bool{}
-
-func isMulti(feature string, rep *ConnectorReport) { usedFeatures[feature] = true }
+// 记录本次报告实际使用的特性，用于版本兼容性检查。
+// 特性集合挂在 ConnectorReport 上而非包级全局变量，保证并发校验互不污染。
+func isMulti(feature string, rep *ConnectorReport) {
+	if rep == nil {
+		return
+	}
+	if rep.features == nil {
+		rep.features = map[string]bool{}
+	}
+	rep.features[feature] = true
+}
 
 // ─── 6. 图标 ──────────────────────────────────────────────────────────────
 
@@ -1220,27 +1812,120 @@ func validateIcon(files map[string]*zip.File, rep *ConnectorReport) {
 		}
 	}
 	if found == "" {
-		rep.add(LevelError, "ICON-01", "icon.svg / icon.png",
-			"缺少图标文件", "在包根目录提供 icon.svg 或 icon.png（建议 64×64，透明背景）")
+		rep.add(LevelError, "ICON-01", "icon.svg / icon.png / icon.jpg",
+			"缺少图标文件", "在包根目录提供 icon.svg、icon.png 或 icon.jpg（建议 64×64，透明背景）")
+		return
+	}
+	raw, status, rerr := readZipFile(files, found)
+	if status != zipReadOK {
+		rule := "ICON-02"
+		if found != "icon.svg" {
+			rule = "ICON-03"
+		}
+		rep.add(LevelError, rule, found,
+			"图标文件存在但无法读取："+zipReadErrMessage(status, rerr),
+			"确认图标文件完整且未损坏")
 		return
 	}
 	if found == "icon.svg" {
-		raw, ok := readZipFile(files, found)
-		if ok {
-			if len(raw) < 100 {
-				rep.add(LevelWarn, "ICON-02", found, "SVG 内容过小，可能不是有效图标", "确认文件完整")
-			}
-			if !strings.Contains(string(raw), "<svg") {
-				rep.add(LevelError, "ICON-02", found, "文件不含 <svg> 标签", "确认是有效的 SVG 文件")
-			}
+		if err := validateSVGIcon(raw); err != nil {
+			rep.add(LevelError, "ICON-02", found, "SVG 图标无效："+err.Error(),
+				"提供完整合法的 SVG 文件，根元素必须是 <svg>")
+			return
 		}
-	} else {
-		size := int64(files[found].UncompressedSize64)
-		if size < 1024 {
-			rep.add(LevelWarn, "ICON-03", found,
-				fmt.Sprintf("图片仅 %d 字节，可能分辨率过低", size), "建议使用 64×64 以上的清晰图标")
+		if len(raw) < 100 {
+			rep.add(LevelWarn, "ICON-02", found, "SVG 内容过小，可能不是有效图标", "确认文件完整")
+		}
+		return
+	}
+	if err := validateRasterIcon(found, raw); err != nil {
+		rep.add(LevelError, "ICON-03", found, err.Error(),
+			"提供真实、未损坏且扩展名与格式一致的 PNG/JPG 图标")
+		return
+	}
+	if len(raw) < 1024 {
+		rep.add(LevelWarn, "ICON-03", found,
+			fmt.Sprintf("图片仅 %d 字节，可能分辨率过低", len(raw)), "建议使用 64×64 以上的清晰图标")
+	}
+}
+
+// validateSVGIcon 用 XML 解析确认根元素确实是 <svg>，注释/文本中的伪 <svg> 不算。
+func validateSVGIcon(raw []byte) error {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return fmt.Errorf("文件为空")
+	}
+	dec := xml.NewDecoder(bytes.NewReader(raw))
+	root := ""
+	depth := 0
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("XML 解析失败：%v", err)
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			if depth == 0 {
+				if root != "" {
+					return fmt.Errorf("包含多个根元素")
+				}
+				root = t.Name.Local
+			}
+			depth++
+		case xml.EndElement:
+			if depth > 0 {
+				depth--
+			}
+		case xml.CharData:
+			if depth == 0 && len(bytes.TrimSpace([]byte(t))) > 0 {
+				return fmt.Errorf("根元素之外包含文本")
+			}
 		}
 	}
+	if depth != 0 {
+		return fmt.Errorf("XML 元素未正确闭合")
+	}
+	if root == "" {
+		return fmt.Errorf("未找到 XML 根元素（纯注释或纯文本不是有效 SVG）")
+	}
+	if root != "svg" {
+		return fmt.Errorf("根元素是 <%s>，不是 <svg>", root)
+	}
+	return nil
+}
+
+// validateRasterIcon 验证 PNG/JPG 魔数，并用 image.DecodeConfig 实际解析尺寸。
+func validateRasterIcon(name string, raw []byte) error {
+	switch name {
+	case "icon.png":
+		pngMagic := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
+		if len(raw) < len(pngMagic) || !bytes.HasPrefix(raw, pngMagic) {
+			return fmt.Errorf("PNG 图标魔数签名无效")
+		}
+	case "icon.jpg":
+		if len(raw) < 3 || raw[0] != 0xFF || raw[1] != 0xD8 || raw[2] != 0xFF {
+			return fmt.Errorf("JPG 图标魔数签名无效（应以 FF D8 FF 开头）")
+		}
+	default:
+		return fmt.Errorf("不支持的图标格式 %q", name)
+	}
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil {
+		return fmt.Errorf("图标解码失败：%v", err)
+	}
+	want := "png"
+	if name == "icon.jpg" {
+		want = "jpeg"
+	}
+	if format != want {
+		return fmt.Errorf("图标实际格式为 %s，与文件名 %s 不一致", format, name)
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 {
+		return fmt.Errorf("图标尺寸非法：%dx%d", cfg.Width, cfg.Height)
+	}
+	return nil
 }
 
 // ─── 7. SKILL.md ──────────────────────────────────────────────────────────
@@ -1273,8 +1958,11 @@ func validateSkills(files map[string]*zip.File, rep *ConnectorReport, scheme str
 	}
 
 	for _, p := range skillPaths {
-		raw, ok := readZipFile(files, p)
-		if !ok {
+		raw, status, rerr := readZipFile(files, p)
+		if status != zipReadOK {
+			rep.add(LevelError, "SKILL-03", p,
+				"SKILL.md 存在但无法读取："+zipReadErrMessage(status, rerr),
+				"确认 SKILL.md 完整且未损坏，大小不超过单文件上限")
 			continue
 		}
 		content := string(raw)
@@ -1320,12 +2008,7 @@ func validateSkills(files map[string]*zip.File, rep *ConnectorReport, scheme str
 		}
 
 		// 内容充实度：仅提示
-		body := content
-		if i := strings.Index(content, "---"); i >= 0 {
-			if j := strings.Index(content[i+3:], "---"); j >= 0 {
-				body = content[i+3+j+3:]
-			}
-		}
+		body := frontmatterBody(content)
 		if len([]rune(strings.TrimSpace(body))) < 80 {
 			rep.add(LevelInfo, "SKILL-05", p,
 				"Skill 正文内容较少",
@@ -1334,37 +2017,180 @@ func validateSkills(files map[string]*zip.File, rep *ConnectorReport, scheme str
 	}
 }
 
-// parseFrontmatter 解析 SKILL.md 的 YAML frontmatter（仅需 name/description 等简单键值）
+// parseFrontmatter 解析 SKILL.md 的 YAML frontmatter（仅需 name/description 等顶层简单键值）。
+// 规则：首行必须是精确的 "---"；结束行必须是整行精确的 "---"；缩进行属于嵌套结构，
+// 不参与顶层键解析；支持 key: value # 注释、基础引号与反转义。
 func parseFrontmatter(content string) (map[string]string, error) {
-	s := strings.TrimPrefix(content, "\ufeff")
-	if !strings.HasPrefix(strings.TrimSpace(s), "---") {
+	lines := normalizedFrontmatterLines(content)
+	if len(lines) == 0 || lines[0] != "---" {
 		return nil, nil
 	}
-	idx := strings.Index(s, "---")
-	if idx < 0 {
-		return nil, fmt.Errorf("缺少起始 ---")
+	end := -1
+	for i := 1; i < len(lines); i++ {
+		if lines[i] == "---" {
+			end = i
+			break
+		}
 	}
-	rest := s[idx+3:]
-	end := strings.Index(rest, "\n---")
 	if end < 0 {
-		return nil, fmt.Errorf("缺少结束 ---")
+		return nil, fmt.Errorf("缺少整行结束 ---")
 	}
-	block := rest[:end]
 
 	out := map[string]string{}
-	for _, line := range strings.Split(block, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
+	for _, line := range lines[1:end] {
+		if line == "" || line[0] == ' ' || line[0] == '\t' {
+			continue // 缩进行是嵌套 YAML，不是顶层字段
+		}
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") ||
+			trimmed == "-" || strings.HasPrefix(trimmed, "- ") {
 			continue
 		}
-		if i := strings.Index(line, ":"); i > 0 {
-			k := strings.TrimSpace(line[:i])
-			v := strings.TrimSpace(line[i+1:])
-			v = strings.Trim(v, `"'`)
-			out[k] = v
+		colon := findYAMLColon(line)
+		if colon <= 0 {
+			continue
 		}
+		key := parseYAMLScalar(line[:colon])
+		if key == "" {
+			continue
+		}
+		out[key] = parseYAMLScalar(line[colon+1:])
 	}
 	return out, nil
+}
+
+func normalizedFrontmatterLines(content string) []string {
+	s := strings.TrimPrefix(content, "\ufeff")
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	return strings.Split(s, "\n")
+}
+
+func frontmatterBody(content string) string {
+	lines := normalizedFrontmatterLines(content)
+	if len(lines) == 0 || lines[0] != "---" {
+		return content
+	}
+	for i := 1; i < len(lines); i++ {
+		if lines[i] == "---" {
+			return strings.Join(lines[i+1:], "\n")
+		}
+	}
+	return content
+}
+
+func findYAMLColon(line string) int {
+	var quote byte
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if quote != 0 {
+			if quote == '"' && c == '\\' {
+				i++
+				continue
+			}
+			if c == quote {
+				if quote == '\'' && i+1 < len(line) && line[i+1] == '\'' {
+					i++
+					continue
+				}
+				quote = 0
+			}
+			continue
+		}
+		if c == '"' || c == '\'' {
+			quote = c
+			continue
+		}
+		if c == ':' {
+			return i
+		}
+	}
+	return -1
+}
+
+func findClosingQuote(s string, start int, quote byte) int {
+	for i := start + 1; i < len(s); i++ {
+		if quote == '"' && s[i] == '\\' {
+			i++
+			continue
+		}
+		if s[i] == quote {
+			if quote == '\'' && i+1 < len(s) && s[i+1] == '\'' {
+				i++
+				continue
+			}
+			return i
+		}
+	}
+	return -1
+}
+
+func unescapeBasicDouble(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			i++
+			switch s[i] {
+			case 'n':
+				b.WriteByte('\n')
+			case 't':
+				b.WriteByte('\t')
+			case 'r':
+				b.WriteByte('\r')
+			case '"':
+				b.WriteByte('"')
+			case '\\':
+				b.WriteByte('\\')
+			case '/':
+				b.WriteByte('/')
+			default:
+				b.WriteByte('\\')
+				b.WriteByte(s[i])
+			}
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func parseYAMLScalar(raw string) string {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return ""
+	}
+	switch v[0] {
+	case '"':
+		if end := findClosingQuote(v, 0, '"'); end > 0 {
+			var out string
+			if err := json.Unmarshal([]byte(v[:end+1]), &out); err == nil {
+				return out
+			}
+			return unescapeBasicDouble(v[1:end])
+		}
+	case '\'':
+		if end := findClosingQuote(v, 0, '\''); end > 0 {
+			return strings.ReplaceAll(v[1:end], "''", "'")
+		}
+	}
+	return stripYAMLInlineComment(v)
+}
+
+// stripYAMLInlineComment 去掉引号外、以空白分隔的 # 行内注释。
+func stripYAMLInlineComment(v string) string {
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if c == '"' || c == '\'' {
+			if end := findClosingQuote(v, i, c); end > i {
+				i = end
+				continue
+			}
+		}
+		if c == '#' && (i == 0 || v[i-1] == ' ' || v[i-1] == '\t') {
+			return strings.TrimSpace(v[:i])
+		}
+	}
+	return strings.TrimSpace(v)
 }
 
 // ─── 8. 安全扫描 ──────────────────────────────────────────────────────────
@@ -1376,15 +2202,16 @@ var secretPatterns = []struct {
 	{"疑似私钥", regexp.MustCompile(`-----BEGIN (RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----`)},
 	{"疑似 AWS Access Key", regexp.MustCompile(`AKIA[0-9A-Z]{16}`)},
 	{"疑似 GitHub Token", regexp.MustCompile(`gh[pousr]_[A-Za-z0-9]{36,}`)},
-	{"疑似 OpenAI Key", regexp.MustCompile(`sk-[A-Za-z0-9]{32,}`)},
+	{"疑似 OpenAI Key", regexp.MustCompile(`sk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{32,}`)},
 	{"疑似 Slack Token", regexp.MustCompile(`xox[baprs]-[0-9A-Za-z-]{10,}`)},
 	{"疑似 JWT", regexp.MustCompile(`eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.`)},
 }
 
 // 明显的占位符/示例值，不算泄露
 var placeholderHints = []string{
-	"your_", "your-", "YOUR_", "xxx", "XXX", "<", ">", "${", "example", "EXAMPLE",
-	"changeme", "CHANGEME", "placeholder", "test-token", "dummy", "fake", "***",
+	"your_", "your-", "xxx", "<", ">", "${", "$", "{{", "}}", "example",
+	"changeme", "placeholder", "test-token", "dummy", "fake", "***", "redacted",
+	"sample", "process.env", "os.getenv", "getenv", "示例", "请填写", "替换为", "你的",
 }
 
 func isPlaceholder(s string) bool {
@@ -1397,48 +2224,254 @@ func isPlaceholder(s string) bool {
 	return false
 }
 
+var (
+	quotedKVRe = regexp.MustCompile(`"((?:[^"\\\r\n]|\\.)*)"\s*:\s*"((?:[^"\\\r\n]|\\.)*)"`)
+	inlineKVRe = regexp.MustCompile(`\b([A-Za-z_][A-Za-z0-9_.-]*)\s*[:=]\s*["']([^"'\r\n]+)["']`)
+	lineKVRe   = regexp.MustCompile(`^\s*(?:export\s+|const\s+|let\s+|var\s+|static\s+|final\s+|readonly\s+)?["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?\s*(?::=|[:=])\s*(.*)$`)
+	hexSecret  = regexp.MustCompile(`^[0-9a-fA-F]{32,}$`)
+	envVarName = regexp.MustCompile(`^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$`)
+
+	// 保留 longSecretRe 兼容旧规则标识；实际扫描使用结构化键值解析以覆盖
+	// camelCase / 大写键、YAML、.env、shell 与脚本中的赋值。
+	longSecretRe = regexp.MustCompile(`(?i)"([A-Za-z0-9_.-]*(?:token|key|secret|password|passwd|credential|authorization|bearer)[A-Za-z0-9_.-]*)"\s*:\s*"([^"\r\n]{24,})"`)
+)
+
+// scanTextCandidate 返回该条目是否可能是文本凭证载体。
+// 常见图片/压缩包/音视频/字体/可执行文件按扩展名跳过，其余文本、脚本、
+// 凭证文件（.pem/.key/.env/.sh 等）以及无扩展名文件都进入扫描。
+func scanTextCandidate(name string) bool {
+	switch strings.ToLower(path.Ext(name)) {
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".pdf",
+		".zip", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar", ".tar",
+		".jar", ".war", ".class", ".exe", ".dll", ".so", ".dylib",
+		".woff", ".woff2", ".ttf", ".otf", ".eot",
+		".mp3", ".mp4", ".mov", ".avi", ".wav", ".ogg", ".flac", ".webm", ".mkv",
+		".docx", ".xlsx", ".pptx", ".odt":
+		return false
+	}
+	return true
+}
+
+func looksLikeBinary(raw []byte) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	n := len(raw)
+	if n > 512 {
+		n = 512
+	}
+	for _, b := range raw[:n] {
+		if b == 0 {
+			return true
+		}
+	}
+	prefixes := [][]byte{
+		{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'},
+		{0xFF, 0xD8, 0xFF},
+		[]byte("GIF8"),
+		[]byte("%PDF-"),
+		[]byte("PK\x03\x04"),
+		[]byte("\x1f\x8b"),
+		[]byte("\x7fELF"),
+	}
+	for _, p := range prefixes {
+		if bytes.HasPrefix(raw, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func unescapeJSONLike(s string) string {
+	var out string
+	if err := json.Unmarshal([]byte(`"`+s+`"`), &out); err == nil {
+		return out
+	}
+	return s
+}
+
+func parseLineValue(rest string) string {
+	rest = strings.TrimSpace(rest)
+	if rest == "" {
+		return ""
+	}
+	switch rest[0] {
+	case '"':
+		if end := findClosingQuote(rest, 0, '"'); end > 0 {
+			return unescapeJSONLike(rest[1:end])
+		}
+	case '\'':
+		if end := findClosingQuote(rest, 0, '\''); end > 0 {
+			return strings.ReplaceAll(rest[1:end], "''", "'")
+		}
+	}
+	rest = stripYAMLInlineComment(rest)
+	rest = strings.TrimSpace(strings.TrimRight(strings.TrimSpace(rest), ",;"))
+	return rest
+}
+
+// credentialKeyLike 识别 token/key/secret/password 等凭证类键名，
+// 覆盖 camelCase、PascalCase、SNAKE_CASE 与 kebab-case。
+func credentialKeyLike(key string) bool {
+	norm := strings.ToLower(strings.TrimSpace(key))
+	norm = strings.NewReplacer("_", "", "-", "", ".", "", " ", "", "/", "").Replace(norm)
+	if norm == "" {
+		return false
+	}
+	for _, ex := range []string{
+		"publickey", "primarykey", "foreignkey", "sortkey", "partitionkey",
+		"cachekey", "rowkey", "hashkey", "hotkey", "keyboard", "keyword",
+		"keyname", "keytype", "keynote", "keyframe", "monkey", "donkey", "turkey",
+		"tokenizer",
+	} {
+		if strings.Contains(norm, ex) {
+			return false
+		}
+	}
+	for _, w := range []string{
+		"token", "secret", "password", "passwd", "pwd", "credential",
+		"authorization", "bearer", "apikey", "accesskey", "privatekey",
+		"clientsecret", "encryptionkey", "signingkey", "sessionkey", "key",
+	} {
+		if strings.Contains(norm, w) {
+			return true
+		}
+	}
+	return false
+}
+
+// highConfidenceSecretValue 只对高置信的高熵/长十六进制值报告 SEC-02，
+// 跳过占位符、URL、路径、环境变量名与短值，降低正常示例误报。
+func highConfidenceSecretValue(val string) (string, bool) {
+	v := strings.TrimSpace(val)
+	if v == "" {
+		return "", false
+	}
+	low := strings.ToLower(v)
+	for _, scheme := range []string{"bearer ", "basic ", "token ", "authorization "} {
+		if strings.HasPrefix(low, scheme) {
+			v = strings.TrimSpace(v[len(scheme):])
+			low = strings.ToLower(v)
+			break
+		}
+	}
+	v = strings.Trim(v, "\"'`")
+	if v == "" || isPlaceholder(v) {
+		return "", false
+	}
+	if len(v) < 24 {
+		return "", false
+	}
+	if strings.ContainsAny(v, " \t\r\n") {
+		return "", false
+	}
+	if strings.Contains(v, "://") || strings.HasPrefix(v, "/") || strings.HasPrefix(v, ".") ||
+		strings.HasPrefix(v, "$") || strings.HasPrefix(v, "%") ||
+		strings.HasPrefix(v, "{") || strings.HasPrefix(v, "[") {
+		return "", false
+	}
+	if envVarName.MatchString(v) {
+		return "", false
+	}
+	if hexSecret.MatchString(v) {
+		return v, true
+	}
+	if hasHighEntropy(v) {
+		return v, true
+	}
+	return "", false
+}
+
 func scanSecrets(files map[string]*zip.File, rep *ConnectorReport) {
 	var names []string
 	for p := range files {
-		ext := strings.ToLower(path.Ext(p))
-		if ext == ".json" || ext == ".md" || ext == ".yaml" || ext == ".yml" || ext == ".svg" {
+		if scanTextCandidate(p) {
 			names = append(names, p)
 		}
 	}
 	sort.Strings(names)
 
 	for _, p := range names {
-		raw, ok := readZipFile(files, p)
-		if !ok {
+		raw, status, rerr := readZipFile(files, p)
+		if status == zipReadTooLarge {
+			// 聚合预算阶段已给出 ZIP-03 阻断错误，这里不重复刷屏。
+			continue
+		}
+		if status != zipReadOK {
+			if status != zipReadMissing {
+				rep.add(LevelError, "ZIP-02", p,
+					"文件存在但无法读取："+zipReadErrMessage(status, rerr),
+					"确认 zip 包未损坏、CRC 正确且条目可读")
+			}
+			continue
+		}
+		if looksLikeBinary(raw) {
 			continue
 		}
 		content := string(raw)
+
+		// SEC-01：每种模式遍历全部匹配；占位符只跳过当前这一处匹配，
+		// 不会让前面的示例值屏蔽后面的真实凭证。
+		knownValues := map[string]bool{}
 		for _, sp := range secretPatterns {
-			if loc := sp.re.FindString(content); loc != "" {
+			seenLoc := map[string]bool{}
+			for _, loc := range sp.re.FindAllString(content, -1) {
 				if isPlaceholder(loc) {
 					continue
 				}
+				knownValues[loc] = true
+				if seenLoc[loc] {
+					continue
+				}
+				seenLoc[loc] = true
 				rep.add(LevelError, "SEC-01", p,
 					"检测到"+sp.name+"（硬编码凭证）",
 					"规范禁止硬编码真实 Token/密钥；请改用 ${VAR} 占位符或 OAuth")
 			}
 		}
-		// 检查明显的高熵长字符串赋值
-		for _, m := range longSecretRe.FindAllStringSubmatch(content, -1) {
-			val := m[2]
-			if isPlaceholder(val) || len(val) < 24 {
+
+		// SEC-02：解析 JSON/键值/脚本中的凭证类键，值达到高熵/长十六进制才阻断，
+		// 避免把普通示例说明误判为真实密钥。
+		reported := map[string]bool{}
+		reportCandidate := func(key, val string) {
+			if !credentialKeyLike(key) {
+				return
+			}
+			norm, ok := highConfidenceSecretValue(val)
+			if !ok {
+				return
+			}
+			for hit := range knownValues {
+				if strings.Contains(norm, hit) || strings.Contains(hit, norm) {
+					return // 已由 SEC-01 报告，避免重复计数
+				}
+			}
+			dedupe := strings.ToLower(key) + "\x00" + norm
+			if reported[dedupe] {
+				return
+			}
+			reported[dedupe] = true
+			rep.add(LevelError, "SEC-02", p,
+				fmt.Sprintf("字段 %s 的值看起来像真实密钥/凭证（高熵或长十六进制串）", key),
+				"真实凭证不应写入包内；请改用 ${VAR} 占位符或示例占位值")
+		}
+
+		for _, m := range quotedKVRe.FindAllStringSubmatch(content, -1) {
+			reportCandidate(unescapeJSONLike(m[1]), unescapeJSONLike(m[2]))
+		}
+		for _, m := range inlineKVRe.FindAllStringSubmatch(content, -1) {
+			reportCandidate(m[1], m[2])
+		}
+		for _, line := range strings.Split(content, "\n") {
+			line = strings.TrimSuffix(line, "\r")
+			m := lineKVRe.FindStringSubmatch(line)
+			if m == nil {
 				continue
 			}
-			if hasHighEntropy(val) {
-				rep.add(LevelWarn, "SEC-02", p,
-					fmt.Sprintf("字段 %s 的值看起来像真实密钥", m[1]),
-					"确认是否为示例值；真实凭证不应写入包内")
-			}
+			reportCandidate(m[1], parseLineValue(m[2]))
 		}
 	}
 }
-
-var longSecretRe = regexp.MustCompile(`"([A-Za-z_]*(?:token|key|secret|password|credential)[A-Za-z_]*)"\s*:\s*"([^"]{24,})"`)
 
 func hasHighEntropy(s string) bool {
 	if len(s) < 20 {
@@ -1466,7 +2499,7 @@ func validateVersionCompat(meta map[string]interface{}, files map[string]*zip.Fi
 	need := ""
 	needStrict := ""
 	features := map[string]bool{}
-	for f := range usedFeatures {
+	for f := range rep.features {
 		features[f] = true
 	}
 	// 从配置推断
@@ -1476,6 +2509,7 @@ func validateVersionCompat(meta map[string]interface{}, files map[string]*zip.Fi
 			features["token"] = true
 		case "server-side":
 			features["server_auth"] = true
+			features["server-side"] = true
 		}
 		if meta["name_zh"] != nil || meta["name_cn"] != nil {
 			features["meta.name_zh"] = true
@@ -1496,27 +2530,70 @@ func validateVersionCompat(meta map[string]interface{}, files map[string]*zip.Fi
 		if !ok {
 			continue
 		}
-		if v > need {
+		if need == "" || compareSemver(v, need) > 0 {
 			need = v
 		}
-		if strictFeatures[f] && v > needStrict {
+		if strictFeatures[f] && (needStrict == "" || compareSemver(v, needStrict) > 0) {
 			needStrict = v
 		}
 	}
-	usedFeatures = map[string]bool{} // 重置，避免跨次污染
 
 	minField := rules.MinVersionField
 	maxField := rules.MaxVersionField
-	declared := stringVal(meta, minField)
+
+	// 无论是否存在 strict 特性、是否声明 min，min/max 字段只要出现就必须
+	// 校验类型/格式；min、max 均有效时再比较版本区间。
+	minPresent := false
+	minStr := ""
+	minValid := false
+	if raw, exists := meta[minField]; exists {
+		minPresent = true
+		if s, ok := raw.(string); !ok {
+			rep.add(LevelError, "VER-01", minField,
+				minField+" 类型应为 string", "改为 x.y.z 版本字符串，内容可为空")
+		} else {
+			minStr = s
+			if s != "" {
+				if _, err := parseSemver(s); err != nil {
+					rep.add(LevelError, "VER-01", minField,
+						fmt.Sprintf("%s %q 不是合法语义化版本号：%v", minField, s, err),
+						"格式如 \"4.24.0\"，各段为不超过 uint64 上限的非负整数")
+				} else {
+					minValid = true
+				}
+			}
+		}
+	}
+	maxStr := ""
+	maxValid := false
+	if raw, exists := meta[maxField]; exists {
+		if s, ok := raw.(string); !ok {
+			rep.add(LevelError, "VER-01", maxField,
+				maxField+" 类型应为 string", "改为 x.y.z 版本字符串，内容可为空")
+		} else {
+			maxStr = s
+			if s != "" {
+				if _, err := parseSemver(s); err != nil {
+					rep.add(LevelError, "VER-01", maxField,
+						fmt.Sprintf("%s %q 不是合法语义化版本号：%v", maxField, s, err),
+						"格式如 \"5.9.9\"，各段为不超过 uint64 上限的非负整数")
+				} else {
+					maxValid = true
+				}
+			}
+		}
+	}
+	if minValid && maxValid && compareSemver(minStr, maxStr) > 0 {
+		rep.add(LevelError, "VER-04", maxField,
+			fmt.Sprintf("%s (%s) 小于 %s (%s)", maxField, maxStr, minField, minStr),
+			"修正版本区间，确保 max >= min")
+	}
+
+	declared := minStr
 
 	// 无阻断性特性时，只对文案类字段给出提示
 	if needStrict == "" {
-		if declared != "" && !semverRe.MatchString(declared) {
-			rep.add(LevelError, "VER-01", minField,
-				minField+" 不是语义化版本号", "格式如 \"4.24.0\"")
-			return
-		}
-		if declared == "" && need != "" {
+		if declared == "" && need != "" && !minPresent {
 			rep.add(LevelInfo, "VER-05", minField,
 				fmt.Sprintf("包内使用了多语言/示例等字段（速查表标注需 v%s+），未声明 %s", need, minField),
 				"这些字段在「字段详解」中标注为基础字段，通常可省略；如面向较新客户端可声明 \""+need+"\"")
@@ -1525,15 +2602,16 @@ func validateVersionCompat(meta map[string]interface{}, files map[string]*zip.Fi
 	}
 
 	if declared == "" {
+		if minPresent {
+			return // min 字段已存在但类型非法，已报 VER-01
+		}
 		// 未声明不阻断（允许留空），仅提示
 		rep.add(LevelInfo, "VER-02", minField,
 			fmt.Sprintf("使用了需要 v%s+ 的特性，但未声明 %s", needStrict, minField),
 			fmt.Sprintf("如面向较新客户端，可在 connector-meta.json 添加 \"%s\": \"%s\"", minField, needStrict))
 		return
 	}
-	if !semverRe.MatchString(declared) {
-		rep.add(LevelError, "VER-01", minField,
-			minField+" 不是语义化版本号", "格式如 \"4.24.0\"")
+	if !minValid {
 		return
 	}
 	if compareSemver(declared, needStrict) < 0 {
@@ -1541,36 +2619,71 @@ func validateVersionCompat(meta map[string]interface{}, files map[string]*zip.Fi
 			fmt.Sprintf("声明 %s，但使用的特性要求至少 %s", declared, needStrict),
 			fmt.Sprintf("改为 \"%s\" 或更高", needStrict))
 	}
-	if mv := stringVal(meta, maxField); mv != "" {
-		if !semverRe.MatchString(mv) {
-			rep.add(LevelWarn, "VER-01", maxField,
-				maxField+" 不是语义化版本号", "格式如 \"5.9.9\"")
-		} else if compareSemver(mv, declared) < 0 {
-			rep.add(LevelError, "VER-04", maxField,
-				maxField+" 小于 "+minField, "修正版本区间")
-		}
+}
+
+// parseSemver 严格解析 x.y.z，每段使用 ParseUint 检查溢出。
+func parseSemver(s string) ([3]uint64, error) {
+	var out [3]uint64
+	if !semverRe.MatchString(s) {
+		return out, fmt.Errorf("格式应为 x.y.z（仅数字段）")
 	}
+	parts := strings.Split(s, ".")
+	for i, p := range parts {
+		n, err := strconv.ParseUint(p, 10, 64)
+		if err != nil {
+			return out, fmt.Errorf("版本段 %q 超出 uint64 范围或非法", p)
+		}
+		out[i] = n
+	}
+	return out, nil
 }
 
 func compareSemver(a, b string) int {
-	pa := strings.Split(a, ".")
-	pb := strings.Split(b, ".")
+	pa, errA := parseSemver(a)
+	pb, errB := parseSemver(b)
+	if errA != nil || errB != nil {
+		return 0
+	}
 	for i := 0; i < 3; i++ {
-		var x, y int
-		if i < len(pa) {
-			x, _ = strconv.Atoi(pa[i])
-		}
-		if i < len(pb) {
-			y, _ = strconv.Atoi(pb[i])
-		}
-		if x != y {
-			if x < y {
+		if pa[i] != pb[i] {
+			if pa[i] < pb[i] {
 				return -1
 			}
 			return 1
 		}
 	}
 	return 0
+}
+
+// ─── URL 协议安全判定 ─────────────────────────────────────────────────────
+
+func urlSchemeOf(s string) string {
+	u, err := url.Parse(strings.TrimSpace(s))
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(u.Scheme)
+}
+
+func isHTTPURL(s string) bool {
+	low := strings.ToLower(strings.TrimSpace(s))
+	if strings.HasPrefix(low, "http://") {
+		return true
+	}
+	return urlSchemeOf(s) == "http"
+}
+
+func isHTTPSURL(s string) bool {
+	low := strings.ToLower(strings.TrimSpace(s))
+	if strings.HasPrefix(low, "https://") {
+		return true
+	}
+	return urlSchemeOf(s) == "https"
+}
+
+func startsHTTPOrHTTPS(s string) bool {
+	low := strings.ToLower(strings.TrimSpace(s))
+	return strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://")
 }
 
 // ─── 报告格式化 ───────────────────────────────────────────────────────────

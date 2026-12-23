@@ -70,7 +70,7 @@ func TestOAuthFlowAgainstMockServer(t *testing.T) {
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"jsonrpc": "2.0", "id": 1,
 			"result": map[string]interface{}{
-				"protocolVersion": "2025-06-18",
+				"protocolVersion": "2025-11-25",
 				"capabilities":    map[string]interface{}{},
 				"serverInfo":      map[string]string{"name": "mock", "version": "1.0"},
 			},
@@ -105,10 +105,10 @@ func TestOAuthFlowAgainstMockServer(t *testing.T) {
 		json.NewDecoder(r.Body).Decode(&req)
 		w.WriteHeader(201)
 		json.NewEncoder(w).Encode(map[string]interface{}{
-			"client_id":                 "mock-client-1",
-			"redirect_uris":             req["redirect_uris"],
+			"client_id":                  "mock-client-1",
+			"redirect_uris":              req["redirect_uris"],
 			"token_endpoint_auth_method": "none",
-			"grant_types":               []string{"authorization_code", "refresh_token"},
+			"grant_types":                []string{"authorization_code", "refresh_token"},
 		})
 	})
 
@@ -270,24 +270,68 @@ func TestRefreshTokenFlow(t *testing.T) {
 	}
 }
 
-// 验证 state 不匹配时拒绝（CSRF 防护）
+// 验证 state 不匹配/缺失时拒绝且不会中止合法流程（CSRF 防护 + 防 DoS）
 func TestAuthorizationStateMismatch(t *testing.T) {
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.ParseForm()
+		if r.Form.Get("grant_type") != "authorization_code" || r.Form.Get("code") != "valid-code" {
+			w.WriteHeader(400)
+			json.NewEncoder(w).Encode(map[string]string{"error": "invalid_grant"})
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"access_token": "token-after-valid-state",
+			"token_type":   "Bearer",
+			"expires_in":   3600,
+		})
+	}))
+	defer tokenSrv.Close()
 	asm := &AuthServerMetadata{
 		AuthorizationEndpoint: "http://127.0.0.1:1/never",
-		TokenEndpoint:         "http://127.0.0.1:1/token",
+		TokenEndpoint:         tokenSrv.URL + "/token",
 	}
 	authRes, err := BeginAuthorization(asm, "cid", "", "", 2e9)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 用错误 state 直接打回调
-	resp, err := http.Get(strings.Replace(authRes.RedirectURI, "/callback", "/callback?code=x&state=WRONG", 1))
+	// 1) 错误 state（甚至带 error 参数）只回 400，不得向 Wait 发送错误/成功
+	resp, err := http.Get(authRes.RedirectURI + "?code=x&state=WRONG&error=access_denied&error_description=csrf")
 	if err != nil {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	if _, err := authRes.Wait(); err == nil {
-		t.Error("state 不匹配时应返回错误")
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("错误 state 应返回 400，实际 %d", resp.StatusCode)
+	}
+	// 2) 缺失 state 同样只回 400
+	resp2, err := http.Get(authRes.RedirectURI + "?code=x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusBadRequest {
+		t.Errorf("缺失 state 应返回 400，实际 %d", resp2.StatusCode)
+	}
+	// 3) 合法 state 仍能完成授权，证明前面的伪造回调没有中止流程
+	u, err := url.Parse(authRes.OpenURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := u.Query().Get("state")
+	if state == "" {
+		t.Fatal("授权 URL 缺少 state")
+	}
+	resp3, err := http.Get(authRes.RedirectURI + "?code=valid-code&state=" + url.QueryEscape(state))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp3.Body.Close()
+	tr, err := authRes.Wait()
+	if err != nil {
+		t.Fatalf("合法回调不应被伪造 state 中止: %v", err)
+	}
+	if tr.AccessToken != "token-after-valid-state" {
+		t.Errorf("access_token = %q", tr.AccessToken)
 	}
 }
 

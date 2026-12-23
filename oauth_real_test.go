@@ -10,6 +10,8 @@ func TestReal58picDiscovery(t *testing.T) {
 	if os.Getenv("REAL_TEST") == "" {
 		t.Skip("设置 REAL_TEST=1 才执行真实网络测试")
 	}
+	// 该真实服务使用非回环 http:// 端点；仅此显式测试放行，生产默认仍要求 HTTPS。
+	t.Setenv("A2AMCP_ALLOW_INSECURE_OAUTH", "1")
 	const urlStr = "http://mcp.58pic.com/mcp"
 
 	needsAuth, metaHint, challenge, err := ProbeAuthRequirement(urlStr)

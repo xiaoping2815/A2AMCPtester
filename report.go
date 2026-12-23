@@ -4,9 +4,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -43,8 +46,12 @@ func ReportDir() string {
 }
 
 func DefaultReportPath() string {
-	return filepath.Join(ReportDir(), fmt.Sprintf("report-%s.html", time.Now().Format("20060102-150405")))
+	seq := atomic.AddUint64(&reportPathSeq, 1)
+	stamp := time.Now().Format("20060102-150405.000000000")
+	return filepath.Join(ReportDir(), fmt.Sprintf("report-%s-%d.html", stamp, seq))
 }
+
+var reportPathSeq uint64
 
 func HistoryPath() string { return filepath.Join(ReportDir(), "history.jsonl") }
 
@@ -60,29 +67,72 @@ type HistoryRow struct {
 	LatencyMs uint64 `json:"latency_ms"`
 }
 
-func AppendHistory(profile string, entries []ReportEntry) {
+// historyMu 串行化进程内的历史追加/读取，保证并发追加不会交错写坏行。
+var historyMu sync.Mutex
+
+// AppendHistory 把本轮条目整批一次写入历史文件；返回写入/同步/关闭错误。
+// 旧调用方忽略返回值仍可正常编译。
+func AppendHistory(profile string, entries []ReportEntry) error {
 	if len(entries) == 0 {
-		return
+		return nil
 	}
 	dir := ReportDir()
-	os.MkdirAll(dir, 0755)
-	f, err := os.OpenFile(HistoryPath(), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
-	if err != nil {
-		return
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return fmt.Errorf("创建历史目录失败: %w", err)
 	}
-	defer f.Close()
 	now := time.Now().Format("2006-01-02 15:04:05")
+	var buf []byte
 	for _, e := range entries {
 		row := HistoryRow{
 			Time: now, Profile: profile, Kind: e.Kind, Name: e.Name,
 			URL: e.URL, Connected: e.Connected, LatencyMs: e.LatencyMs,
 		}
-		data, _ := json.Marshal(row)
-		f.Write(append(data, '\n'))
+		data, err := json.Marshal(row)
+		if err != nil {
+			return fmt.Errorf("序列化历史记录失败: %w", err)
+		}
+		buf = append(buf, data...)
+		buf = append(buf, '\n')
 	}
+
+	historyMu.Lock()
+	defer historyMu.Unlock()
+
+	f, err := os.OpenFile(HistoryPath(), os.O_CREATE|os.O_APPEND|os.O_RDWR, 0644)
+	if err != nil {
+		return fmt.Errorf("打开历史文件失败: %w", err)
+	}
+	origSize := int64(0)
+	if st, statErr := f.Stat(); statErr == nil {
+		origSize = st.Size()
+	}
+	// 一次完整 Write 写入整批完整行；短写/失败时尽量回滚到写入前长度，避免留下半行。
+	n, werr := f.Write(buf)
+	if werr == nil && n != len(buf) {
+		werr = io.ErrShortWrite
+	}
+	if werr != nil {
+		_ = f.Truncate(origSize)
+		_ = f.Sync()
+		_ = f.Close()
+		return fmt.Errorf("追加历史失败: %w", werr)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("同步历史文件失败: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("关闭历史文件失败: %w", err)
+	}
+	return nil
 }
 
 func ReadHistory(limit int) []HistoryRow {
+	if limit <= 0 {
+		return nil
+	}
+	historyMu.Lock()
+	defer historyMu.Unlock()
 	data, err := os.ReadFile(HistoryPath())
 	if err != nil {
 		return nil
@@ -108,9 +158,43 @@ func ReadHistory(limit int) []HistoryRow {
 
 func WriteHTML(path, title string, entries []ReportEntry) error {
 	dir := filepath.Dir(path)
-	os.MkdirAll(dir, 0755)
-	html := RenderHTML(title, entries)
-	return os.WriteFile(path, []byte(html), 0644)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return fmt.Errorf("创建报告目录失败: %w", err)
+	}
+	content := []byte(RenderHTML(title, entries))
+	tmp, err := os.CreateTemp(dir, ".report-*.tmp")
+	if err != nil {
+		return fmt.Errorf("创建临时报告文件失败: %w", err)
+	}
+	tmpName := tmp.Name()
+	cleanup := func() { _ = os.Remove(tmpName) }
+	if n, err := tmp.Write(content); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return fmt.Errorf("写入临时报告失败: %w", err)
+	} else if n != len(content) {
+		_ = tmp.Close()
+		cleanup()
+		return fmt.Errorf("写入临时报告失败: %w", io.ErrShortWrite)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return fmt.Errorf("同步临时报告失败: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		cleanup()
+		return fmt.Errorf("关闭临时报告失败: %w", err)
+	}
+	if err := os.Chmod(tmpName, 0644); err != nil {
+		cleanup()
+		return fmt.Errorf("设置报告权限失败: %w", err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		cleanup()
+		return fmt.Errorf("替换报告文件失败: %w", err)
+	}
+	return nil
 }
 
 func esc(s string) string { return html.EscapeString(s) }
@@ -151,6 +235,7 @@ func RenderHTML(title string, entries []ReportEntry) string {
 			esc(e.Kind), esc(e.Name), conn, e.LatencyMs, esc(e.URL), esc(e.Report)))
 	}
 
+	version := esc("v" + currentVersion)
 	return fmt.Sprintf(`<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -195,7 +280,7 @@ footer{color:var(--t3);font-size:12px;margin-top:28px;padding-top:16px;border-to
 @media print{body{padding:16px}.kpi,.card,.tbl-wrap{box-shadow:none;border:1px solid #ddd}pre.report{max-height:none}}
 </style></head><body>
 <h1>%s</h1>
-<div class="sub">生成时间 %s ｜ A2AMCP 测试工具 v0.8.7</div>
+<div class="sub">生成时间 %s ｜ A2AMCP 测试工具 %s</div>
 <div class="cards">
 <div class="kpi k-total"><b>%d</b><span>测试项</span></div>
 <div class="kpi k-ok"><b>%d</b><span>成功</span></div>
@@ -205,12 +290,13 @@ footer{color:var(--t3);font-size:12px;margin-top:28px;padding-top:16px;border-to
 %s</tbody></table></div>
 <h2>明细</h2>
 %s
-<footer><span>A2AMCP 协议测试工具 v0.7.0</span><span>%s</span></footer>
+<footer><span>A2AMCP 协议测试工具 %s</span><span>%s</span></footer>
 </body></html>`,
 		esc(title),
 		esc(title),
 		esc(time.Now().Format("2006-01-02 15:04:05")),
+		version,
 		total, pass, fail,
-		rows.String(), details.String(), esc(time.Now().Format("2006-01-02 15:04:05")),
+		rows.String(), details.String(), version, esc(time.Now().Format("2006-01-02 15:04:05")),
 	)
 }
