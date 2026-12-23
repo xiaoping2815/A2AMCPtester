@@ -618,6 +618,85 @@ func (a *App) RefreshOAuth(idx int) string {
 	return "✅ token 已刷新"
 }
 
+// ─── 大模型 → A2A 对话 ────────────────────────────────────────────────────
+
+// ChatWithA2A 使用所选 OpenAI 兼容模型配置生成回答，再把回答转发给所选 A2A Agent。
+// historyJSON 是前端维护的 JSON 数组（[{role:"user"|"assistant", content:"..."}]），用于多轮上下文；
+// 后端不持久化对话内容，也不会把 API Key 写入日志/结果。
+func (a *App) ChatWithA2A(modelID, agentID, prompt, historyJSON string) ChatAndSendResult {
+	fail := func(stage, msg string) ChatAndSendResult {
+		return ChatAndSendResult{Stage: stage, Error: msg, Prompt: prompt}
+	}
+	a.mu.Lock()
+	if a.configErr != "" {
+		cfgErr := a.configErr
+		a.mu.Unlock()
+		return fail("input", "配置加载失败："+cfgErr)
+	}
+	var modelCfg *OpenAIConfig
+	for i := range a.config.OpenAICfgs {
+		if a.config.OpenAICfgs[i].ID == modelID {
+			copied := a.config.OpenAICfgs[i]
+			modelCfg = &copied
+			break
+		}
+	}
+	var agentCfg *A2AAgentConfig
+	for i := range a.config.A2AAgents {
+		if a.config.A2AAgents[i].ID == agentID {
+			copied := a.config.A2AAgents[i]
+			agentCfg = &copied
+			break
+		}
+	}
+	profile := a.config.Profile
+	a.mu.Unlock()
+	if modelCfg == nil {
+		return fail("input", "所选模型配置不存在（可能已被删除），请重新选择")
+	}
+	if agentCfg == nil {
+		return fail("input", "所选 A2A Agent 不存在（可能已被删除），请先在 A2A 页添加")
+	}
+	if strings.TrimSpace(prompt) == "" {
+		return fail("input", "请输入要发送的内容")
+	}
+	var history []ChatMessage
+	if strings.TrimSpace(historyJSON) != "" {
+		if len(historyJSON) > 4<<20 {
+			return fail("input", "对话历史过大，请清空对话后重试")
+		}
+		if err := json.Unmarshal([]byte(historyJSON), &history); err != nil {
+			return fail("input", "对话历史不是合法 JSON："+err.Error())
+		}
+	}
+
+	res := ChatAndSendA2A(*modelCfg, *agentCfg, prompt, history)
+
+	modelName := strings.TrimSpace(modelCfg.Name)
+	if modelName == "" {
+		modelName = strings.TrimSpace(modelCfg.Model)
+	}
+	agentName := strings.TrimSpace(agentCfg.Name)
+	if agentName == "" {
+		agentName = strings.TrimSpace(agentCfg.URL)
+	}
+	entry := ReportEntry{
+		Kind:      "OpenAI",
+		Name:      modelName + " → " + agentName,
+		URL:       agentCfg.URL,
+		Connected: res.Success,
+		LatencyMs: res.TotalLatencyMs,
+		Report:    res.FormatReport(),
+	}
+	a.mu.Lock()
+	key := "chat:" + modelCfg.ID + ":" + agentCfg.ID
+	a.entries[key] = entry
+	a.results[key] = res.FormatReport()
+	a.mu.Unlock()
+	_ = AppendHistory(profile, []ReportEntry{entry})
+	return res
+}
+
 // ─── Connector 校验 ───────────────────────────────────────────────────────
 
 // PickAndValidateConnector 打开文件选择框选 zip 并校验，返回文本报告。

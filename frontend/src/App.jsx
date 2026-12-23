@@ -813,8 +813,91 @@ function OpenAIPage({ config, onSave }) {
   const [saving, setSaving] = useState(false)
   const [deletingIdx, setDeletingIdx] = useState(null)
   const deletingRef = useRef(null)
+  // “大模型 → A2A 对话”状态
+  const [chatModelId, setChatModelId] = useState('')
+  const [chatAgentId, setChatAgentId] = useState('')
+  const [chatInput, setChatInput] = useState('')
+  const [chatBusy, setChatBusy] = useState(false)
+  const [chatTurns, setChatTurns] = useState([])
+  const [chatError, setChatError] = useState('')
+  const chatBusyRef = useRef(false)
 
   const cfgList = Array.isArray(config.openai_configs) ? config.openai_configs : []
+  const agentList = Array.isArray(config.a2a_agents) ? config.a2a_agents : []
+  const selectedModel = cfgList.find(m => m.id === chatModelId) || null
+  const selectedAgent = agentList.find(a => a.id === chatAgentId) || null
+
+  // 配置增删后自动选中第一个可用项；当前选择仍存在则保持不变
+  useEffect(() => {
+    const models = Array.isArray(config.openai_configs) ? config.openai_configs : []
+    const agents = Array.isArray(config.a2a_agents) ? config.a2a_agents : []
+    setChatModelId(prev => (prev && models.some(m => m.id === prev) ? prev : (models[0]?.id || '')))
+    setChatAgentId(prev => (prev && agents.some(a => a.id === prev) ? prev : (agents[0]?.id || '')))
+  }, [config])
+
+  const clearChat = () => {
+    if (chatBusyRef.current) return
+    setChatTurns([])
+    setChatError('')
+  }
+
+  const sendChat = async () => {
+    if (chatBusyRef.current) return
+    if (!selectedModel) { message.warning('请先在 OpenAI 页添加并选择模型配置'); return }
+    if (!selectedAgent) { message.warning('请先在 A2A 页添加 Agent，再回来选择目标'); return }
+    const prompt = chatInput.trim()
+    if (!prompt) { message.warning('请输入要发送的内容'); return }
+    // 仅把当前模型+当前 Agent 的成功轮次作为多轮上下文：user=用户输入，assistant=大模型生成内容
+    const history = []
+    for (const t of chatTurns) {
+      if (t.success && t.modelId === selectedModel.id && t.agentId === selectedAgent.id && t.llm?.content) {
+        history.push({ role: 'user', content: t.prompt })
+        history.push({ role: 'assistant', content: t.llm.content })
+      }
+    }
+    chatBusyRef.current = true
+    setChatBusy(true)
+    setChatError('')
+    try {
+      const res = await call('ChatWithA2A', selectedModel.id, selectedAgent.id, prompt, JSON.stringify(history))
+      if (!isRecord(res)) {
+        const msg = typeof res === 'string' && res.startsWith('ERROR:') ? res : '后端返回结果异常'
+        setChatError(msg)
+        message.error(msg)
+        return
+      }
+      const turn = {
+        id: genConfigId('turn'),
+        time: new Date().toLocaleTimeString(),
+        prompt,
+        modelId: selectedModel.id,
+        agentId: selectedAgent.id,
+        modelLabel: selectedModel.name || selectedModel.model || selectedModel.base_url || '模型',
+        agentLabel: selectedAgent.name || selectedAgent.url || 'A2A Agent',
+        success: !!res.success,
+        error: res.error || '',
+        stage: res.stage || '',
+        llm: isRecord(res.llm) ? res.llm : {},
+        a2a: isRecord(res.a2a) ? res.a2a : {},
+        totalLatencyMs: Number(res.total_latency_ms) || 0,
+      }
+      setChatTurns(prev => [...prev, turn])
+      if (turn.success) {
+        setChatInput('')
+        message.success('已完成一轮大模型 → A2A 对话')
+      } else {
+        setChatError(turn.error || '对话失败')
+        message.error(turn.error || '对话失败')
+      }
+    } catch (e) {
+      const msg = '对话请求失败：' + (e?.message || e)
+      setChatError(msg)
+      message.error(msg)
+    } finally {
+      chatBusyRef.current = false
+      setChatBusy(false)
+    }
+  }
 
   const save = async () => {
     if (saving) return
@@ -829,7 +912,7 @@ function OpenAIPage({ config, onSave }) {
     const name = v.base ? v.base.replace(/^https?:\/\//, '').replace(/\/.*$/, '') : 'llm'
     newCfg.openai_configs.push({
       id: genConfigId('ai'), name, base_url: v.base, api_key: v.key || '', model: v.model || '',
-      temperature, max_tokens: maxTokens, system_prompt: '',
+      temperature, max_tokens: maxTokens, system_prompt: v.system || '',
     })
     setSaving(true)
     try {
@@ -905,21 +988,144 @@ function OpenAIPage({ config, onSave }) {
         style={{ marginBottom: 16 }}
         locale={{ emptyText: '暂无模型配置' }}
       />
-      <Card title="大模型 → A2A 对话" size="small">
+      <Card
+        title="大模型 → A2A 对话"
+        size="small"
+        extra={<Button size="small" disabled={chatBusy || chatTurns.length === 0} onClick={clearChat}>清空对话</Button>}
+      >
         <Alert
           type="info"
           showIcon
-          message="该功能暂未实现，仅支持保存模型配置"
-          description="当前版本暂不支持从大模型生成内容并发送给 A2A Agent，模型配置的新增、保存与删除不受影响。"
+          style={{ marginBottom: 12 }}
+          message="流程：你的输入 → OpenAI 兼容大模型生成回答 → 自动以 A2A message/send 转发给所选 Agent → 展示 Agent 回复"
+          description="对话上下文仅保存在当前页面内存中；API Key 支持 env:变量名 / file:路径，后端日志与结果不会包含密钥。"
         />
+        <Space wrap align="center" style={{ marginBottom: 12 }}>
+          <Text strong>模型配置</Text>
+          <Select
+            value={selectedModel ? selectedModel.id : undefined}
+            onChange={setChatModelId}
+            placeholder="请先添加模型配置"
+            style={{ width: 280 }}
+            disabled={chatBusy}
+            options={cfgList.map(m => ({
+              value: m.id,
+              label: `${m.name || m.model || m.base_url || '模型'}${m.model && m.name !== m.model ? ' · ' + m.model : ''}`,
+            }))}
+          />
+          <Text strong>A2A Agent</Text>
+          <Select
+            value={selectedAgent ? selectedAgent.id : undefined}
+            onChange={setChatAgentId}
+            placeholder="请先在 A2A 页添加 Agent"
+            style={{ width: 300 }}
+            disabled={chatBusy}
+            options={agentList.map(a => ({ value: a.id, label: `${a.name || 'Agent'} · ${a.url}` }))}
+          />
+        </Space>
+        {cfgList.length === 0 && (
+          <Alert type="warning" showIcon style={{ marginBottom: 12 }} message="还没有大模型配置，请先点上方「添加模型」填写 Base URL、模型名和 API Key。" />
+        )}
+        {agentList.length === 0 && (
+          <Alert type="warning" showIcon style={{ marginBottom: 12 }} message="还没有 A2A Agent，请先到「A2A」页添加一个可用的 Agent URL。" />
+        )}
+        {selectedModel && selectedModel.max_tokens > 0 && selectedModel.max_tokens < 256 && (
+          <Alert
+            type="warning"
+            showIcon
+            style={{ marginBottom: 12 }}
+            message="当前 max_tokens 较小：若使用带推理过程的模型，可能全部消耗在 reasoning_tokens 而没有正文，建议增大或留空使用服务端默认值。"
+          />
+        )}
+        {chatTurns.length > 0 && (
+          <div style={{ maxHeight: 520, overflowY: 'auto', border: '1px solid #eef1f6', borderRadius: 8, padding: 12, marginBottom: 12, background: '#fafbfc' }}>
+            {chatTurns.map(t => (
+              <div key={t.id} style={{ marginBottom: 16 }}>
+                <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 8 }}>
+                  <div style={{ background: '#eff6ff', border: '1px solid #bfdbfe', borderRadius: 10, padding: '8px 12px', maxWidth: '88%' }}>
+                    <Text type="secondary" style={{ fontSize: 12 }}>你 · {t.time} · {t.modelLabel} → {t.agentLabel}</Text>
+                    <pre style={{ margin: '4px 0 0', whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontFamily: 'inherit', fontSize: 13 }}>{t.prompt}</pre>
+                  </div>
+                </div>
+                {t.llm?.success ? (
+                  <div style={{ marginBottom: 8 }}>
+                    <Space size="small" wrap>
+                      <Tag color="processing">大模型生成</Tag>
+                      <Text type="secondary" style={{ fontSize: 12 }}>
+                        {t.llm.model || t.modelLabel} · {t.llm.latency_ms || 0} ms · tokens {t.llm.total_tokens || 0}
+                        {t.llm.reasoning_tokens > 0 ? `（其中推理 ${t.llm.reasoning_tokens}）` : ''}
+                        {t.llm.finish_reason ? ` · finish_reason=${t.llm.finish_reason}` : ''}
+                      </Text>
+                    </Space>
+                    <pre style={{ margin: '6px 0 0', padding: 10, whiteSpace: 'pre-wrap', wordBreak: 'break-word', background: '#fff', border: '1px solid #e2e6ed', borderRadius: 8, fontSize: 13, fontFamily: 'ui-monospace, Consolas, monospace' }}>{t.llm.content}</pre>
+                  </div>
+                ) : (
+                  <Alert type="error" showIcon style={{ marginBottom: 8 }} message="大模型调用失败" description={t.llm?.error || t.error || '未知错误'} />
+                )}
+                {t.llm?.success && (
+                  t.a2a?.success ? (
+                    <div>
+                      <Space size="small" wrap>
+                        <Tag color="success">A2A 回复</Tag>
+                        <Text type="secondary" style={{ fontSize: 12 }}>
+                          {t.a2a.agent_name || t.agentLabel} · {t.a2a.latency_ms || 0} ms
+                          {t.a2a.task_id ? ` · Task ${t.a2a.task_id}` : ''}
+                          {t.a2a.task_state ? ` · ${t.a2a.task_state}` : ''}
+                        </Text>
+                      </Space>
+                      {t.a2a.response ? (
+                        <pre style={{ margin: '6px 0 0', padding: 10, whiteSpace: 'pre-wrap', wordBreak: 'break-word', background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: 8, fontSize: 13, fontFamily: 'ui-monospace, Consolas, monospace' }}>{t.a2a.response}</pre>
+                      ) : (
+                        <div style={{ marginTop: 6 }}><Text type="secondary">Agent 已完成任务，但未返回文本回复。</Text></div>
+                      )}
+                    </div>
+                  ) : (
+                    <Alert type="error" showIcon message="大模型已生成回答，但转发到 A2A Agent 失败" description={t.error || t.a2a?.error || '未知错误'} />
+                  )
+                )}
+                <div style={{ marginTop: 6 }}><Text type="secondary" style={{ fontSize: 12 }}>本轮总耗时 {t.totalLatencyMs || 0} ms</Text></div>
+              </div>
+            ))}
+          </div>
+        )}
+        {chatError && chatTurns.length === 0 && (
+          <Alert type="error" showIcon style={{ marginBottom: 12 }} message={chatError} />
+        )}
+        <TextArea
+          rows={3}
+          value={chatInput}
+          onChange={e => setChatInput(e.target.value)}
+          disabled={chatBusy}
+          placeholder="输入想让大模型回答并发送给 A2A Agent 的内容，例如：请用一句话介绍你能提供哪些帮助"
+          onKeyDown={e => {
+            if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !e.nativeEvent?.isComposing) {
+              e.preventDefault()
+              sendChat()
+            }
+          }}
+        />
+        <div style={{ marginTop: 10, display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+          <Button
+            type="primary"
+            icon={<ThunderboltOutlined />}
+            loading={chatBusy}
+            disabled={!selectedModel || !selectedAgent || !chatInput.trim()}
+            onClick={sendChat}
+          >
+            大模型生成并发送给 A2A
+          </Button>
+          <Text type="secondary" style={{ fontSize: 12 }}>Ctrl + Enter 快速发送；每次发送先调用大模型，再把模型回答作为消息转发给所选 Agent。</Text>
+          {chatBusy && <Text type="secondary" style={{ fontSize: 12 }}><SyncOutlined spin /> 正在调用大模型并等待 A2A Agent 回复…</Text>}
+        </div>
       </Card>
       <Modal title="新增大模型配置" open={modalOpen} onOk={save} onCancel={() => { if (!saving) setModalOpen(false) }} width={500} okText="添加" cancelText="取消" confirmLoading={saving}>
           <Form form={form} layout="vertical">
             <Form.Item name="base" label="Base URL" rules={[{ required: true, message: '请填写 Base URL' }]}><Input placeholder="https://api.openai.com/v1" /></Form.Item>
-            <Form.Item name="key" label="API Key（支持 env:）"><Input placeholder="env:OPENAI_KEY" /></Form.Item>
+            <Form.Item name="key" label="API Key（支持 env:变量名 / file:路径，推荐不要直接保存明文）"><Input.Password placeholder="env:OPENAI_KEY" autoComplete="off" /></Form.Item>
             <Form.Item name="model" label="模型名"><Input placeholder="gpt-4o" /></Form.Item>
             <Form.Item name="temp" label="temperature" rules={[temperatureRule]} extra="留空默认 0.7；填 0 则保留 0"><Input placeholder="0.7" /></Form.Item>
-            <Form.Item name="max" label="max_tokens（0 = 不传）" rules={[maxTokensRule]}><Input placeholder="0" /></Form.Item>
+            <Form.Item name="max" label="max_tokens（0 = 不传，使用服务端默认值）" rules={[maxTokensRule]} extra="带 reasoning 的模型请留空或设置足够大（如 512+），过小会只有推理 token 没有正文"><Input placeholder="0" /></Form.Item>
+            <Form.Item name="system" label="System Prompt（可选）"><TextArea rows={2} placeholder="例如：你是一名资深技术专家，请用简洁专业的中文回答。" /></Form.Item>
           </Form>
         </Modal>
     </div>

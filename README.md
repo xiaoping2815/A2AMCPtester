@@ -13,6 +13,7 @@
 | MCP 测试 | `initialize` 握手、版本协商与回退、capabilities 判断、tools/resources/prompts 分页拉全、`tools/call` 试调用 |
 | **MCP OAuth** | **完整授权链路：401 探测 → RFC 9728 资源元数据 → RFC 8414 授权服务器元数据 → RFC 7591 动态注册(DCR) → RFC 7636 PKCE(S256) → 授权码换 token → 自动刷新** |
 | A2A 测试 | Agent Card 发现、`message/send`、`message/stream`（含状态序列） |
+| **大模型 → A2A 对话** | **在 OpenAI 页选择模型配置和 A2A Agent，先调用 OpenAI 兼容 `/chat/completions` 生成回答，再自动以 A2A `message/send` 转发给 Agent；支持多轮上下文、异步 Task 轮询、同步显示两段回复** |
 | **连接器校验** | **支持 WorkBuddy / TeleAgent(TA) 两套规范**，上传 Connector zip 离线校验：包结构、元信息、MCP/CLI 配置、凭证表单、Skill 文档、安全扫描、版本兼容性 |
 | 凭据 | Bearer（支持 `env:变量名` 引用）、OAuth 授权（凭据持久化到配置） |
 | 环境 | `profile`（默认 `stable`，可设 dev/pre/prod）常驻显示，生产环境执行需二次确认 |
@@ -176,7 +177,7 @@ GUI 顶部「检查更新」会查 GitHub 最新 Release：
 {
   "schema_version": 2,
   "profile": "stable",
-  "tool_version": "0.12.1",
+  "tool_version": "0.13.0",
   "protocol_versions": ["2026-07-28", "2025-11-25"],
   "mcp_servers": [
     {
@@ -194,11 +195,34 @@ GUI 顶部「检查更新」会查 GitHub 最新 Release：
       "url": "http://127.0.0.1:8001",
       "auth": { "type": "none" }
     }
+  ],
+  "openai_configs": [
+    {
+      "id": "ai-1",
+      "name": "demo-llm",
+      "base_url": "https://api.openai.com/v1",
+      "api_key": "env:OPENAI_API_KEY",
+      "model": "gpt-4o-mini",
+      "temperature": 0.7,
+      "max_tokens": 0,
+      "system_prompt": ""
+    }
   ]
 }
 ```
 
 凭据不要写明文：`"token": "env:MCP_TOKEN"` 或 `"api_key": "file:C:/secrets/key.txt"`，运行时解析。
+
+### 大模型 → A2A 对话
+
+在 GUI 的「OpenAI」页添加模型配置（Base URL、模型名、API Key、temperature、max_tokens、可选 System Prompt），再在下方选择模型和 A2A Agent，输入内容即可：
+
+1. 调用 `{base_url}/chat/completions`（自动兼容 Base URL 末尾是否带 `/v1`、`/`、或已写完整的 `/chat/completions`）；API Key 只在调用瞬间解析，不写入结果、日志或报告。
+2. 把模型生成的回答作为文本消息发送给 Agent Card 声明的 JSON-RPC 端点（跨源/降级端点不会附带 Authorization）。
+3. 如果 Agent 返回 `submitted`/`working` 异步 Task，会按 `tasks/get` 轮询到 `completed`/`failed`/`canceled`/`rejected` 等终态；`input-required`/`auth-required` 会提示需要人工处理。
+4. 页面逐轮展示用户输入、大模型回答、A2A Agent 回复及耗时/token 用量；同一模型和 Agent 的成功轮次会作为多轮上下文继续发送。结果也会写入报告条目和测试历史。
+
+> 带 reasoning 的模型（例如 DeepSeek 系列）会把部分 `completion_tokens` 用于内部推理。`max_tokens` 过小可能只消耗推理 token 而没有正文，建议留空（使用服务端默认值）或设置为 512 及以上。
 
 ## CLI
 
@@ -206,11 +230,13 @@ GUI 顶部「检查更新」会查 GitHub 最新 Release：
 |---|---|
 | `--cli mcp <url>` | 测试单个 MCP Server |
 | `--cli a2a <url>` | 测试单个 A2A Agent |
+| `--cli openai <base_url> <model> <api_key>` | 调用 OpenAI 兼容 `/chat/completions` 做连通性验证 |
+| `--cli chat <base_url> <model> <api_key> <a2a_url> <prompt>` | 大模型生成回答并转发给 A2A Agent，打印两段回复与耗时/token |
 | `--cli oauth <url>` | 执行 OAuth 授权（发现→DCR→PKCE→换 token），可加 `--save` 写入配置 |
 | `--cli connector <zip>` | 校验 Connector 交付包，`--spec workbuddy\|ta` 指定规范（默认 workbuddy） |
 | `--cli all` | 批量测试并导出 HTML 报告 |
 | `--cli report` | 批量测试并导出 HTML 报告 |
-| `--cli serve` | 以 MCP Server 形式常驻 |
+| `--cli serve [--bind addr] [--port n] [--token t]` | 以 MCP Server 形式常驻（默认 `127.0.0.1:7801`） |
 
 ## 作为 MCP Server 被调用
 
@@ -238,10 +264,11 @@ GUI 顶部「检查更新」会查 GitHub 最新 Release：
 | `connector_workbuddy.go` | WorkBuddy 规范规则定义（`_zh`、server_auth、4.x 版本表） |
 | `connector_ta.go` | TeleAgent 规范规则定义（`_cn`、无 server_auth、skill-only、私有字段管控） |
 | `a2a.go` | A2A 卡片 / message/send / stream 状态序列 / 报告 |
+| `openai.go` | **OpenAI 兼容 `/chat/completions` 调用、大模型 → A2A 转发、异步 Task 轮询与结构化结果** |
 | `server.go` | 内置 MCP Server（net/http / 鉴权 / 限流 / 端口回退） |
 | `report.go` | HTML 报告渲染 / history |
 | `cli.go` | CLI 模式 |
-| `zz_regression_test.go` / `oauth_test.go` / `connector_test.go` / `connector_ta_test.go` | 回归测试（配置、服务、OAuth 全链路、两套 Connector 规范） |
+| `zz_regression_test.go` / `oauth_test.go` / `connector_test.go` / `connector_ta_test.go` / `*_fix_test.go` / `openai_test.go` | 回归测试（配置、服务、OAuth 全链路、两套 Connector 规范、MCP/A2A 协议、安全与更新、OpenAI→A2A 对话） |
 | `frontend/dist/index.html` | 四页 UI（React + Ant Design） |
 
 ## 文档

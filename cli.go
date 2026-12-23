@@ -40,6 +40,20 @@ func runCLI(args []string) {
 			os.Exit(0)
 		}
 		os.Exit(1)
+	case "openai":
+		// --cli openai <base_url> <model> <api_key>，api_key 支持 env:/file: 引用
+		if len(args) < 4 || strings.TrimSpace(args[1]) == "" || strings.TrimSpace(args[2]) == "" {
+			fmt.Fprintln(os.Stderr, "用法: --cli openai <base_url> <model> <api_key>")
+			os.Exit(2)
+		}
+		os.Exit(runCLIOpenAI(args[1], args[2], args[3]))
+	case "chat":
+		// --cli chat <base_url> <model> <api_key> <a2a_url> <prompt>
+		if len(args) < 6 || strings.TrimSpace(args[4]) == "" || strings.TrimSpace(strings.Join(args[5:], " ")) == "" {
+			fmt.Fprintln(os.Stderr, "用法: --cli chat <base_url> <model> <api_key> <a2a_url> <prompt>")
+			os.Exit(2)
+		}
+		os.Exit(runCLIChat(args[1], args[2], args[3], args[4], strings.Join(args[5:], " ")))
 	case "all", "report":
 		runCLIBatch()
 	case "serve":
@@ -89,6 +103,31 @@ func runCLI(args []string) {
 		printUsage()
 		os.Exit(2)
 	}
+}
+
+// runCLIOpenAI 对 OpenAI 兼容端点做一次最小真实调用，不落盘、不打印 API Key。
+func runCLIOpenAI(baseURL, model, apiKey string) int {
+	cfg := OpenAIConfig{Name: "cli", BaseURL: baseURL, Model: model, APIKey: apiKey, Temperature: 0.7}
+	res, err := ChatCompletion(cfg, []ChatMessage{{Role: "user", Content: "请用一句简短的话问候用户。"}})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "❌ 大模型调用失败: %v\n", err)
+		return 1
+	}
+	fmt.Printf("✅ 大模型调用成功\n模型: %s\nfinish_reason: %s\n耗时: %d ms\ntokens: prompt=%d / completion=%d / reasoning=%d / total=%d\n回复: %s\n",
+		res.Model, res.FinishReason, res.LatencyMs, res.PromptTokens, res.CompletionTokens, res.ReasoningTokens, res.TotalTokens, res.Content)
+	return 0
+}
+
+// runCLIChat 执行 --cli chat：大模型生成回答 → 转发给 A2A Agent → 打印链路结果。
+func runCLIChat(baseURL, model, apiKey, a2aURL, prompt string) int {
+	cfg := OpenAIConfig{Name: "cli", BaseURL: baseURL, Model: model, APIKey: apiKey, Temperature: 0.7}
+	agent := A2AAgentConfig{Name: "cli-target", URL: a2aURL, Auth: AuthConfig{Type: "none"}}
+	res := ChatAndSendA2A(cfg, agent, prompt, nil)
+	fmt.Print(res.FormatReport())
+	if res.Success {
+		return 0
+	}
+	return 1
 }
 
 // runCLIBatch 执行 --cli all / report：配置损坏、报告写入失败或任一批量目标失败都返回非0。
@@ -328,6 +367,10 @@ func printUsage() {
 CLI:
   --cli mcp     <url>            测试单个 MCP Server
   --cli a2a     <url>            测试单个 A2A Agent
+  --cli openai  <base_url> <model> <api_key>  调用 OpenAI 兼容 /chat/completions
+  --cli chat    <base_url> <model> <api_key> <a2a_url> <prompt>
+                                 大模型生成回答并转发给 A2A Agent
+                                 （api_key 支持 env:变量名 / file:路径 / 明文）
   --cli oauth   <mcp-url>        执行 OAuth 授权（发现→DCR→PKCE→换 token）
                [--save <path>]   授权成功后写入配置（默认配置文件，- 同默认）
   --cli connector <zip>          校验 Connector 交付包

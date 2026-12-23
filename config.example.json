@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "profile": "stable",
-  "tool_version": "0.12.1",
+  "tool_version": "0.13.0",
   "protocol_versions": ["2026-07-28", "2025-11-25"],
   "mcp_servers": [
     {
@@ -20,5 +20,16 @@
       "auth": { "type": "none" }
     }
   ],
-  "openai_configs": []
+  "openai_configs": [
+    {
+      "id": "ai-demo",
+      "name": "demo-llm",
+      "base_url": "https://api.openai.com/v1",
+      "api_key": "env:OPENAI_API_KEY",
+      "model": "gpt-4o-mini",
+      "temperature": 0.7,
+      "max_tokens": 0,
+      "system_prompt": ""
+    }
+  ]
 }
