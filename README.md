@@ -279,14 +279,14 @@ GUI 顶部「检查更新」会查 GitHub 最新 Release：
 | `cli.go` | CLI 模式 |
 | `cli_extra.go` | **CLI 扩展：mcp/a2a 可选 Token、tool、task/tasks、history、openai --stream** |
 | `zz_regression_test.go` / `oauth_test.go` / `connector_test.go` / `connector_ta_test.go` / `*_fix_test.go` / `openai_test.go` | 回归测试（配置、服务、OAuth 全链路、两套 Connector 规范、MCP/A2A 协议、安全与更新、OpenAI→A2A 对话） |
-| `frontend/dist/index.html` | 四页 UI（React + Ant Design） |
+| `frontend/dist/index.html` | 五页 UI（MCP / A2A / 连接器 / OpenAI / 服务，React + Ant Design） |
 
 ## 文档
 
 | 文档 | 内容 |
 |---|---|
-| [doc/design.md](doc/design.md) | 设计讨论稿：架构、功能地图、界面结构、模块职责、打包与自动更新流程、技术选型取舍 |
-| [doc/devlog.md](doc/devlog.md) | 开发日志：逐项状态记录（历史权威文档） |
+| [doc/design.md](doc/design.md) | **历史设计讨论稿（已标注过时）**：旧 Rust 架构、功能地图、界面结构、技术选型取舍；仅作回迁参考 |
+| [doc/devlog.md](doc/devlog.md) | **历史开发日志（Rust v0.6，已标注过时）**：旧版逐项状态记录；当前状态以 README 为准 |
 | [doc/lessons-learned.md](doc/lessons-learned.md) | 开发经验沉淀：工具链、跨平台配置、协议版本与 OAuth 踩坑记录 |
 
 ## 许可证
