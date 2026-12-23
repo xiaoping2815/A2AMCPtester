@@ -45,15 +45,20 @@ type App struct {
 
 	// 最近一次 Connector 包校验结果
 	lastConnector *ConnectorReport
+
+	// 大模型 → A2A 流式对话：requestID → context.CancelFunc
+	chatMu      sync.Mutex
+	chatCancels map[string]context.CancelFunc
 }
 
 func NewApp() *App {
 	cfg, cfgErr := LoadConfig()
 	return &App{
-		config:    cfg,
-		configErr: cfgErr,
-		results:   make(map[string]string),
-		entries:   make(map[string]ReportEntry),
+		config:      cfg,
+		configErr:   cfgErr,
+		results:     make(map[string]string),
+		entries:     make(map[string]ReportEntry),
+		chatCancels: make(map[string]context.CancelFunc),
 	}
 }
 
@@ -620,42 +625,85 @@ func (a *App) RefreshOAuth(idx int) string {
 
 // ─── 大模型 → A2A 对话 ────────────────────────────────────────────────────
 
+// lookupChatTargets 按稳定 ID 取模型/Agent 配置副本与当前 profile。
+func (a *App) lookupChatTargets(modelID, agentID string) (OpenAIConfig, A2AAgentConfig, string, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.configErr != "" {
+		return OpenAIConfig{}, A2AAgentConfig{}, "", fmt.Errorf("配置加载失败：%s", a.configErr)
+	}
+	var modelCfg OpenAIConfig
+	foundModel := false
+	for i := range a.config.OpenAICfgs {
+		if a.config.OpenAICfgs[i].ID == modelID {
+			modelCfg = a.config.OpenAICfgs[i]
+			foundModel = true
+			break
+		}
+	}
+	if !foundModel {
+		return OpenAIConfig{}, A2AAgentConfig{}, "", fmt.Errorf("所选模型配置不存在（可能已被删除），请重新选择")
+	}
+	var agentCfg A2AAgentConfig
+	foundAgent := false
+	for i := range a.config.A2AAgents {
+		if a.config.A2AAgents[i].ID == agentID {
+			agentCfg = a.config.A2AAgents[i]
+			foundAgent = true
+			break
+		}
+	}
+	if !foundAgent {
+		return OpenAIConfig{}, A2AAgentConfig{}, "", fmt.Errorf("所选 A2A Agent 不存在（可能已被删除），请先在 A2A 页添加")
+	}
+	return modelCfg, agentCfg, a.config.Profile, nil
+}
+
+func chatModelLabel(cfg OpenAIConfig) string {
+	if s := strings.TrimSpace(cfg.Name); s != "" {
+		return s
+	}
+	if s := strings.TrimSpace(cfg.Model); s != "" {
+		return s
+	}
+	return strings.TrimSpace(cfg.BaseURL)
+}
+
+func chatAgentLabel(cfg A2AAgentConfig) string {
+	if s := strings.TrimSpace(cfg.Name); s != "" {
+		return s
+	}
+	return strings.TrimSpace(cfg.URL)
+}
+
+// recordChatResult 把一轮对话写入 OpenAI 报告条目与测试历史（只含脱敏后的结果）。
+func (a *App) recordChatResult(modelCfg OpenAIConfig, agentCfg A2AAgentConfig, profile string, res ChatAndSendResult) {
+	entry := ReportEntry{
+		Kind:      "OpenAI",
+		Name:      chatModelLabel(modelCfg) + " → " + chatAgentLabel(agentCfg),
+		URL:       agentCfg.URL,
+		Connected: res.Success,
+		LatencyMs: res.TotalLatencyMs,
+		Report:    res.FormatReport(),
+	}
+	a.mu.Lock()
+	key := "chat:" + modelCfg.ID + ":" + agentCfg.ID
+	a.entries[key] = entry
+	a.results[key] = res.FormatReport()
+	a.mu.Unlock()
+	_ = AppendHistory(profile, []ReportEntry{entry})
+}
+
 // ChatWithA2A 使用所选 OpenAI 兼容模型配置生成回答，再把回答转发给所选 A2A Agent。
-// historyJSON 是前端维护的 JSON 数组（[{role:"user"|"assistant", content:"..."}]），用于多轮上下文；
-// 后端不持久化对话内容，也不会把 API Key 写入日志/结果。
+// historyJSON 是调用方传入的 JSON 数组（[{role:"user"|"assistant", content:"..."}]），用于兼容旧调用；
+// GUI 使用 ChatWithA2AStream，由后端从持久化会话自动还原多轮上下文。
 func (a *App) ChatWithA2A(modelID, agentID, prompt, historyJSON string) ChatAndSendResult {
 	fail := func(stage, msg string) ChatAndSendResult {
 		return ChatAndSendResult{Stage: stage, Error: msg, Prompt: prompt}
 	}
-	a.mu.Lock()
-	if a.configErr != "" {
-		cfgErr := a.configErr
-		a.mu.Unlock()
-		return fail("input", "配置加载失败："+cfgErr)
-	}
-	var modelCfg *OpenAIConfig
-	for i := range a.config.OpenAICfgs {
-		if a.config.OpenAICfgs[i].ID == modelID {
-			copied := a.config.OpenAICfgs[i]
-			modelCfg = &copied
-			break
-		}
-	}
-	var agentCfg *A2AAgentConfig
-	for i := range a.config.A2AAgents {
-		if a.config.A2AAgents[i].ID == agentID {
-			copied := a.config.A2AAgents[i]
-			agentCfg = &copied
-			break
-		}
-	}
-	profile := a.config.Profile
-	a.mu.Unlock()
-	if modelCfg == nil {
-		return fail("input", "所选模型配置不存在（可能已被删除），请重新选择")
-	}
-	if agentCfg == nil {
-		return fail("input", "所选 A2A Agent 不存在（可能已被删除），请先在 A2A 页添加")
+	modelCfg, agentCfg, profile, err := a.lookupChatTargets(modelID, agentID)
+	if err != nil {
+		return fail("input", err.Error())
 	}
 	if strings.TrimSpace(prompt) == "" {
 		return fail("input", "请输入要发送的内容")
@@ -670,31 +718,100 @@ func (a *App) ChatWithA2A(modelID, agentID, prompt, historyJSON string) ChatAndS
 		}
 	}
 
-	res := ChatAndSendA2A(*modelCfg, *agentCfg, prompt, history)
-
-	modelName := strings.TrimSpace(modelCfg.Name)
-	if modelName == "" {
-		modelName = strings.TrimSpace(modelCfg.Model)
-	}
-	agentName := strings.TrimSpace(agentCfg.Name)
-	if agentName == "" {
-		agentName = strings.TrimSpace(agentCfg.URL)
-	}
-	entry := ReportEntry{
-		Kind:      "OpenAI",
-		Name:      modelName + " → " + agentName,
-		URL:       agentCfg.URL,
-		Connected: res.Success,
-		LatencyMs: res.TotalLatencyMs,
-		Report:    res.FormatReport(),
-	}
-	a.mu.Lock()
-	key := "chat:" + modelCfg.ID + ":" + agentCfg.ID
-	a.entries[key] = entry
-	a.results[key] = res.FormatReport()
-	a.mu.Unlock()
-	_ = AppendHistory(profile, []ReportEntry{entry})
+	res := ChatAndSendA2A(modelCfg, agentCfg, prompt, history)
+	a.recordChatResult(modelCfg, agentCfg, profile, res)
 	return res
+}
+
+// ChatWithA2AStream 是 GUI 使用的流式版本：
+//   - 通过 Wails 事件 "a2amcp:chat-delta" 实时推送 {requestId, content, reasoning} 增量
+//   - 使用持久化会话的历史（含 A2A Agent 回复）作为双向多轮上下文
+//   - 完成后把本轮追加到会话文件；CancelChat(requestID) 可中断大模型流或 A2A 等待
+func (a *App) ChatWithA2AStream(requestID, conversationID, modelID, agentID, prompt string) ChatAndSendResult {
+	fail := func(stage, msg string) ChatAndSendResult {
+		return ChatAndSendResult{Stage: stage, Error: msg, Prompt: prompt, ConversationID: conversationID}
+	}
+	modelCfg, agentCfg, profile, err := a.lookupChatTargets(modelID, agentID)
+	if err != nil {
+		return fail("input", err.Error())
+	}
+	if strings.TrimSpace(prompt) == "" {
+		return fail("input", "请输入要发送的内容")
+	}
+	var conv *Conversation
+	if strings.TrimSpace(conversationID) != "" {
+		conv, err = getConversationStore(conversationID)
+		if err != nil {
+			return fail("input", err.Error())
+		}
+		if conv.ModelID != modelID || conv.AgentID != agentID {
+			return fail("input", "该会话已绑定其它模型或 A2A Agent，请新建对话后重试")
+		}
+	}
+	history := conversationHistory(conv)
+	if strings.TrimSpace(requestID) == "" {
+		requestID = NewID("chat")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	a.chatMu.Lock()
+	if a.chatCancels == nil {
+		a.chatCancels = make(map[string]context.CancelFunc)
+	}
+	if old, exists := a.chatCancels[requestID]; exists {
+		old()
+	}
+	a.chatCancels[requestID] = cancel
+	a.chatMu.Unlock()
+	defer func() {
+		cancel()
+		a.chatMu.Lock()
+		delete(a.chatCancels, requestID)
+		a.chatMu.Unlock()
+	}()
+
+	a.mu.Lock()
+	wctx := a.ctx
+	a.mu.Unlock()
+	onDelta := func(contentDelta, reasoningDelta string) {
+		if wctx == nil || (contentDelta == "" && reasoningDelta == "") {
+			return
+		}
+		runtime.EventsEmit(wctx, "a2amcp:chat-delta", map[string]interface{}{
+			"requestId": requestID,
+			"content":   contentDelta,
+			"reasoning": reasoningDelta,
+		})
+	}
+	res := chatAndSendA2A(ctx, modelCfg, agentCfg, prompt, history, true, onDelta)
+	convID := strings.TrimSpace(conversationID)
+	if conv != nil {
+		convID = conv.ID
+	}
+	saved, saveErr := appendConversationTurn(convID, modelID, agentID, chatModelLabel(modelCfg), chatAgentLabel(agentCfg), prompt, res)
+	if saveErr != nil {
+		res.Success = false
+		res.Stage = "save"
+		if res.Error != "" {
+			res.Error += "；"
+		}
+		res.Error += "会话保存失败: " + saveErr.Error()
+	} else {
+		res.ConversationID = saved.ID
+	}
+	a.recordChatResult(modelCfg, agentCfg, profile, res)
+	return res
+}
+
+// CancelChat 取消指定 requestID 的流式对话（中断大模型 SSE 读取或 A2A 等待/轮询）。
+func (a *App) CancelChat(requestID string) string {
+	a.chatMu.Lock()
+	cancel := a.chatCancels[requestID]
+	a.chatMu.Unlock()
+	if cancel == nil {
+		return "没有正在进行的对话请求"
+	}
+	cancel()
+	return "已请求取消"
 }
 
 // ─── Connector 校验 ───────────────────────────────────────────────────────

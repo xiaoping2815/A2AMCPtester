@@ -64,6 +64,30 @@ const maxTokensRule = {
   },
 }
 
+const formatChatTime = (s) => {
+  if (!s) return ''
+  const d = new Date(s)
+  return Number.isNaN(d.getTime()) ? String(s) : d.toLocaleString()
+}
+
+// 后端持久化会话使用 snake_case；转换为页面内部使用的 turn 结构
+const mapStoredTurn = (t) => ({
+  id: t.id || genConfigId('turn'),
+  time: t.time || '',
+  prompt: t.prompt || '',
+  modelId: t.model_id || '',
+  agentId: t.agent_id || '',
+  modelLabel: t.model_label || '',
+  agentLabel: t.agent_label || '',
+  success: !!t.success,
+  canceled: !!t.canceled,
+  error: t.error || '',
+  stage: t.stage || '',
+  llm: isRecord(t.llm) ? t.llm : {},
+  a2a: isRecord(t.a2a) ? t.a2a : {},
+  totalLatencyMs: Number(t.total_latency_ms) || 0,
+})
+
 // Go 后端 JSON 字段为 snake_case；AuthConfig 无 Label() 方法，需前端自行计算
 const authLabel = (a) => {
   if (!a) return '无'
@@ -820,7 +844,11 @@ function OpenAIPage({ config, onSave }) {
   const [chatBusy, setChatBusy] = useState(false)
   const [chatTurns, setChatTurns] = useState([])
   const [chatError, setChatError] = useState('')
+  const [conversations, setConversations] = useState([])
+  const [activeConversationId, setActiveConversationId] = useState('')
+  const [streamState, setStreamState] = useState(null)
   const chatBusyRef = useRef(false)
+  const requestIdRef = useRef(null)
 
   const cfgList = Array.isArray(config.openai_configs) ? config.openai_configs : []
   const agentList = Array.isArray(config.a2a_agents) ? config.a2a_agents : []
@@ -835,10 +863,87 @@ function OpenAIPage({ config, onSave }) {
     setChatAgentId(prev => (prev && agents.some(a => a.id === prev) ? prev : (agents[0]?.id || '')))
   }, [config])
 
-  const clearChat = () => {
+  const loadConversations = useCallback(async () => {
+    const list = await call('ListConversations')
+    setConversations(Array.isArray(list) ? list : [])
+  }, [])
+
+  useEffect(() => { loadConversations() }, [loadConversations])
+
+  // 订阅 Wails 后端实时增量事件（window.runtime 由 Wails 注入；普通浏览器预览时安全跳过）
+  useEffect(() => {
+    const rt = typeof window !== 'undefined' ? window.runtime : null
+    if (!rt || typeof rt.EventsOn !== 'function') return undefined
+    const handler = (ev) => {
+      if (!isRecord(ev) || !ev.requestId || ev.requestId !== requestIdRef.current) return
+      setStreamState(prev => {
+        if (!prev || prev.requestId !== ev.requestId) return prev
+        return {
+          ...prev,
+          content: prev.content + (typeof ev.content === 'string' ? ev.content : ''),
+          reasoning: prev.reasoning + (typeof ev.reasoning === 'string' ? ev.reasoning : ''),
+        }
+      })
+    }
+    rt.EventsOn('a2amcp:chat-delta', handler)
+    return () => {
+      try { if (typeof rt.EventsOff === 'function') rt.EventsOff('a2amcp:chat-delta') } catch { /* ignore */ }
+    }
+  }, [])
+
+  const startNewConversation = () => {
     if (chatBusyRef.current) return
+    setActiveConversationId('')
     setChatTurns([])
     setChatError('')
+  }
+
+  const openConversation = async (id) => {
+    if (chatBusyRef.current || !id) return
+    const c = await call('GetConversation', id)
+    if (!isRecord(c)) {
+      message.error(typeof c === 'string' && c.startsWith('ERROR:') ? c : '会话不存在或读取失败')
+      loadConversations()
+      return
+    }
+    setActiveConversationId(c.id || id)
+    setChatTurns((Array.isArray(c.turns) ? c.turns : []).map(mapStoredTurn))
+    if (c.model_id) setChatModelId(c.model_id)
+    if (c.agent_id) setChatAgentId(c.agent_id)
+    setChatError('')
+  }
+
+  const deleteActiveConversation = () => {
+    if (chatBusyRef.current || !activeConversationId) return
+    const id = activeConversationId
+    const title = conversations.find(c => c.id === id)?.title || '当前对话'
+    Modal.confirm({
+      title: '删除历史会话',
+      content: `确定永久删除会话「${title}」及其全部轮次吗？`,
+      okText: '删除',
+      cancelText: '取消',
+      okButtonProps: { danger: true },
+      onOk: async () => {
+        const err = await call('DeleteConversation', id)
+        if (typeof err === 'string' && err && !err.startsWith('ERROR:')) { message.error(err); return }
+        if (typeof err === 'string' && err.startsWith('ERROR:')) { message.error(err); return }
+        message.success('会话已删除')
+        if (activeConversationId === id) {
+          setActiveConversationId('')
+          setChatTurns([])
+          setChatError('')
+        }
+        await loadConversations()
+      },
+    })
+  }
+
+  const cancelChat = async () => {
+    const id = requestIdRef.current
+    if (!id) return
+    const msg = await call('CancelChat', id)
+    if (typeof msg === 'string' && msg.startsWith('ERROR:')) message.error(msg)
+    else message.info(msg || '已请求取消')
   }
 
   const sendChat = async () => {
@@ -847,19 +952,17 @@ function OpenAIPage({ config, onSave }) {
     if (!selectedAgent) { message.warning('请先在 A2A 页添加 Agent，再回来选择目标'); return }
     const prompt = chatInput.trim()
     if (!prompt) { message.warning('请输入要发送的内容'); return }
-    // 仅把当前模型+当前 Agent 的成功轮次作为多轮上下文：user=用户输入，assistant=大模型生成内容
-    const history = []
-    for (const t of chatTurns) {
-      if (t.success && t.modelId === selectedModel.id && t.agentId === selectedAgent.id && t.llm?.content) {
-        history.push({ role: 'user', content: t.prompt })
-        history.push({ role: 'assistant', content: t.llm.content })
-      }
-    }
+    const requestId = genConfigId('chat')
+    const modelLabel = selectedModel.name || selectedModel.model || selectedModel.base_url || '模型'
+    const agentLabel = selectedAgent.name || selectedAgent.url || 'A2A Agent'
+    requestIdRef.current = requestId
     chatBusyRef.current = true
     setChatBusy(true)
     setChatError('')
+    setStreamState({ requestId, prompt, modelLabel, agentLabel, content: '', reasoning: '' })
     try {
-      const res = await call('ChatWithA2A', selectedModel.id, selectedAgent.id, prompt, JSON.stringify(history))
+      // 多轮上下文由后端从持久化会话还原（包含用户输入、上轮大模型输出和 A2A Agent 回复）
+      const res = await call('ChatWithA2AStream', requestId, activeConversationId || '', selectedModel.id, selectedAgent.id, prompt)
       if (!isRecord(res)) {
         const msg = typeof res === 'string' && res.startsWith('ERROR:') ? res : '后端返回结果异常'
         setChatError(msg)
@@ -868,13 +971,14 @@ function OpenAIPage({ config, onSave }) {
       }
       const turn = {
         id: genConfigId('turn'),
-        time: new Date().toLocaleTimeString(),
+        time: new Date().toISOString(),
         prompt,
         modelId: selectedModel.id,
         agentId: selectedAgent.id,
-        modelLabel: selectedModel.name || selectedModel.model || selectedModel.base_url || '模型',
-        agentLabel: selectedAgent.name || selectedAgent.url || 'A2A Agent',
+        modelLabel,
+        agentLabel,
         success: !!res.success,
+        canceled: !!res.canceled,
         error: res.error || '',
         stage: res.stage || '',
         llm: isRecord(res.llm) ? res.llm : {},
@@ -882,9 +986,13 @@ function OpenAIPage({ config, onSave }) {
         totalLatencyMs: Number(res.total_latency_ms) || 0,
       }
       setChatTurns(prev => [...prev, turn])
+      if (typeof res.conversation_id === 'string' && res.conversation_id) setActiveConversationId(res.conversation_id)
+      loadConversations()
       if (turn.success) {
         setChatInput('')
         message.success('已完成一轮大模型 → A2A 对话')
+      } else if (turn.canceled) {
+        message.warning('已取消本轮对话')
       } else {
         setChatError(turn.error || '对话失败')
         message.error(turn.error || '对话失败')
@@ -894,8 +1002,10 @@ function OpenAIPage({ config, onSave }) {
       setChatError(msg)
       message.error(msg)
     } finally {
+      requestIdRef.current = null
       chatBusyRef.current = false
       setChatBusy(false)
+      setStreamState(null)
     }
   }
 
@@ -991,15 +1101,31 @@ function OpenAIPage({ config, onSave }) {
       <Card
         title="大模型 → A2A 对话"
         size="small"
-        extra={<Button size="small" disabled={chatBusy || chatTurns.length === 0} onClick={clearChat}>清空对话</Button>}
+        extra={<Button size="small" danger disabled={chatBusy || !activeConversationId} onClick={deleteActiveConversation}>删除当前会话</Button>}
       >
         <Alert
           type="info"
           showIcon
           style={{ marginBottom: 12 }}
-          message="流程：你的输入 → OpenAI 兼容大模型生成回答 → 自动以 A2A message/send 转发给所选 Agent → 展示 Agent 回复"
-          description="对话上下文仅保存在当前页面内存中；API Key 支持 env:变量名 / file:路径，后端日志与结果不会包含密钥。"
+          message="流程：你的输入 → OpenAI 兼容大模型流式生成回答 → 自动以 A2A message/send 转发给所选 Agent → 展示 Agent 回复"
+          description="对话自动持久化到本地 reports/conversations/，支持多会话切换与删除；多轮上下文包含用户输入、上轮大模型输出和 A2A Agent 回复；生成过程可实时查看并取消。API Key 支持 env:变量名 / file:路径，日志、会话与结果不会包含密钥。"
         />
+        <Space wrap align="center" style={{ marginBottom: 12 }}>
+          <Text strong>历史会话</Text>
+          <Select
+            value={activeConversationId || undefined}
+            onChange={openConversation}
+            placeholder="新对话（首次发送后自动保存）"
+            style={{ width: 360 }}
+            disabled={chatBusy}
+            options={conversations.map(c => ({
+              value: c.id,
+              label: `${c.title || '新对话'} · ${c.turn_count || 0} 轮${c.last_success === false ? ' · 最近失败' : ''}`,
+            }))}
+          />
+          <Button size="small" icon={<PlusOutlined />} onClick={startNewConversation} disabled={chatBusy}>新建对话</Button>
+          <Text type="secondary" style={{ fontSize: 12 }}>共 {conversations.length} 个历史会话</Text>
+        </Space>
         <Space wrap align="center" style={{ marginBottom: 12 }}>
           <Text strong>模型配置</Text>
           <Select
@@ -1037,13 +1163,13 @@ function OpenAIPage({ config, onSave }) {
             message="当前 max_tokens 较小：若使用带推理过程的模型，可能全部消耗在 reasoning_tokens 而没有正文，建议增大或留空使用服务端默认值。"
           />
         )}
-        {chatTurns.length > 0 && (
+        {(chatTurns.length > 0 || streamState) && (
           <div style={{ maxHeight: 520, overflowY: 'auto', border: '1px solid #eef1f6', borderRadius: 8, padding: 12, marginBottom: 12, background: '#fafbfc' }}>
             {chatTurns.map(t => (
               <div key={t.id} style={{ marginBottom: 16 }}>
                 <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 8 }}>
                   <div style={{ background: '#eff6ff', border: '1px solid #bfdbfe', borderRadius: 10, padding: '8px 12px', maxWidth: '88%' }}>
-                    <Text type="secondary" style={{ fontSize: 12 }}>你 · {t.time} · {t.modelLabel} → {t.agentLabel}</Text>
+                    <Text type="secondary" style={{ fontSize: 12 }}>你 · {formatChatTime(t.time)} · {t.modelLabel} → {t.agentLabel}</Text>
                     <pre style={{ margin: '4px 0 0', whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontFamily: 'inherit', fontSize: 13 }}>{t.prompt}</pre>
                   </div>
                 </div>
@@ -1058,6 +1184,13 @@ function OpenAIPage({ config, onSave }) {
                       </Text>
                     </Space>
                     <pre style={{ margin: '6px 0 0', padding: 10, whiteSpace: 'pre-wrap', wordBreak: 'break-word', background: '#fff', border: '1px solid #e2e6ed', borderRadius: 8, fontSize: 13, fontFamily: 'ui-monospace, Consolas, monospace' }}>{t.llm.content}</pre>
+                  </div>
+                ) : t.canceled ? (
+                  <div style={{ marginBottom: 8 }}>
+                    <Alert type="warning" showIcon message="本轮已取消" description={t.error || '已取消'} />
+                    {t.llm?.content && (
+                      <pre style={{ margin: '6px 0 0', padding: 10, whiteSpace: 'pre-wrap', wordBreak: 'break-word', background: '#fffbeb', border: '1px solid #fde68a', borderRadius: 8, fontSize: 13, fontFamily: 'ui-monospace, Consolas, monospace' }}>{t.llm.content}</pre>
+                    )}
                   </div>
                 ) : (
                   <Alert type="error" showIcon style={{ marginBottom: 8 }} message="大模型调用失败" description={t.llm?.error || t.error || '未知错误'} />
@@ -1079,6 +1212,8 @@ function OpenAIPage({ config, onSave }) {
                         <div style={{ marginTop: 6 }}><Text type="secondary">Agent 已完成任务，但未返回文本回复。</Text></div>
                       )}
                     </div>
+                  ) : t.canceled ? (
+                    <Alert type="warning" showIcon message="大模型已生成回答，但已取消等待 A2A Agent" description={t.error || '已取消'} />
                   ) : (
                     <Alert type="error" showIcon message="大模型已生成回答，但转发到 A2A Agent 失败" description={t.error || t.a2a?.error || '未知错误'} />
                   )
@@ -1086,6 +1221,33 @@ function OpenAIPage({ config, onSave }) {
                 <div style={{ marginTop: 6 }}><Text type="secondary" style={{ fontSize: 12 }}>本轮总耗时 {t.totalLatencyMs || 0} ms</Text></div>
               </div>
             ))}
+            {streamState && (
+              <div key={streamState.requestId} style={{ marginBottom: 16 }}>
+                <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 8 }}>
+                  <div style={{ background: '#eff6ff', border: '1px solid #bfdbfe', borderRadius: 10, padding: '8px 12px', maxWidth: '88%' }}>
+                    <Text type="secondary" style={{ fontSize: 12 }}>你 · 正在发送 · {streamState.modelLabel} → {streamState.agentLabel}</Text>
+                    <pre style={{ margin: '4px 0 0', whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontFamily: 'inherit', fontSize: 13 }}>{streamState.prompt}</pre>
+                  </div>
+                </div>
+                <div>
+                  <Space size="small" wrap>
+                    <Tag color="processing">大模型输出（实时）</Tag>
+                    <Text type="secondary" style={{ fontSize: 12 }}>{streamState.modelLabel}</Text>
+                    {chatBusy && <Button size="small" danger onClick={cancelChat}>取消生成</Button>}
+                  </Space>
+                  {streamState.reasoning && (
+                    <details style={{ marginTop: 6 }}>
+                      <summary style={{ cursor: 'pointer', fontSize: 12, color: '#8b95a5' }}>推理过程（实时，{streamState.reasoning.length} 字符）</summary>
+                      <pre style={{ margin: '6px 0 0', padding: 10, whiteSpace: 'pre-wrap', wordBreak: 'break-word', background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 8, fontSize: 12, color: '#64748b', fontFamily: 'ui-monospace, Consolas, monospace' }}>{streamState.reasoning}</pre>
+                    </details>
+                  )}
+                  <pre style={{ margin: '6px 0 0', padding: 10, whiteSpace: 'pre-wrap', wordBreak: 'break-word', background: '#fff', border: '1px solid #e2e6ed', borderRadius: 8, fontSize: 13, fontFamily: 'ui-monospace, Consolas, monospace' }}>{streamState.content || '等待模型输出…'}</pre>
+                  <div style={{ marginTop: 6 }}>
+                    <Text type="secondary" style={{ fontSize: 12 }}><SyncOutlined spin /> 正在接收流式输出；模型完成后自动转发给 A2A Agent 并等待回复…</Text>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         )}
         {chatError && chatTurns.length === 0 && (

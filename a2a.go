@@ -688,12 +688,20 @@ func parseA2AResponse(raw []byte, expectedID int) (map[string]interface{}, error
 
 // rpcPost 的 authHeader 参数是调用方已经决定好的凭据（仅同源时才应非空）。
 func rpcPost(client *http.Client, url, authHeader, method string, params map[string]interface{}, result *A2AResult) error {
+	return rpcPostContext(context.Background(), client, url, authHeader, method, params, result)
+}
+
+// rpcPostContext 与 rpcPost 相同，但允许调用方通过 ctx 取消请求/轮询等待。
+func rpcPostContext(ctx context.Context, client *http.Client, url, authHeader, method string, params map[string]interface{}, result *A2AResult) error {
 	body, err := json.Marshal(map[string]interface{}{"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
 	if err != nil {
 		result.Log = append(result.Log, fmt.Sprintf("  ❌ 编码请求失败: %v", err))
 		return fmt.Errorf("编码请求失败: %w", err)
 	}
-	req, err := http.NewRequest("POST", url, bytes.NewReader(body))
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(body))
 	if err != nil {
 		result.Log = append(result.Log, fmt.Sprintf("  ❌ 无效的 JSON-RPC 端点: %v", err))
 		return fmt.Errorf("构造请求失败: %w", err)

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -47,6 +48,27 @@ func TestOpenAIRealLive(t *testing.T) {
 	}
 	t.Logf("大模型直连成功: model=%s finish_reason=%s latency=%dms tokens(prompt=%d completion=%d reasoning=%d total=%d) content=%q",
 		direct.Model, direct.FinishReason, direct.LatencyMs, direct.PromptTokens, direct.CompletionTokens, direct.ReasoningTokens, direct.TotalTokens, direct.Content)
+
+	// 第一段补充：验证真实端点的流式 SSE 输出与增量回调。
+	var streamed, streamedReasoning strings.Builder
+	deltaCount := 0
+	streamRes, err := ChatCompletionStream(context.Background(), model, []ChatMessage{{Role: "user", Content: "请只回复两个字：收到"}}, func(contentDelta, reasoningDelta string) {
+		if contentDelta != "" {
+			deltaCount++
+			streamed.WriteString(contentDelta)
+		}
+		if reasoningDelta != "" {
+			streamedReasoning.WriteString(reasoningDelta)
+		}
+	})
+	if err != nil {
+		t.Fatalf("真实大模型流式调用失败: %v", err)
+	}
+	if !streamRes.Success || strings.TrimSpace(streamRes.Content) == "" || streamed.String() != streamRes.Content {
+		t.Fatalf("真实流式结果异常: result=%+v streamed=%q", streamRes, streamed.String())
+	}
+	t.Logf("大模型流式成功: model=%s finish_reason=%s latency=%dms 正文增量包=%d 正文=%q 推理字符=%d tokens(total=%d reasoning=%d)",
+		streamRes.Model, streamRes.FinishReason, streamRes.LatencyMs, deltaCount, streamRes.Content, len([]rune(streamedReasoning.String())), streamRes.TotalTokens, streamRes.ReasoningTokens)
 
 	// 第二段：真实大模型生成 → 本机 Mock A2A Agent 走真实 Agent Card 发现 + message/send。
 	var mu sync.Mutex

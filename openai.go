@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/url"
@@ -38,6 +40,7 @@ type ChatMessage struct {
 type OpenAIChatResult struct {
 	Success          bool   `json:"success"`
 	Content          string `json:"content"`
+	ReasoningContent string `json:"reasoning_content,omitempty"`
 	Model            string `json:"model"`
 	FinishReason     string `json:"finish_reason"`
 	PromptTokens     int    `json:"prompt_tokens"`
@@ -65,11 +68,13 @@ type A2AMessageResult struct {
 type ChatAndSendResult struct {
 	Success        bool             `json:"success"`
 	Stage          string           `json:"stage"` // done / llm / a2a
+	Canceled       bool             `json:"canceled,omitempty"`
 	Error          string           `json:"error,omitempty"`
 	Prompt         string           `json:"prompt"`
 	LLM            OpenAIChatResult `json:"llm"`
 	A2A            A2AMessageResult `json:"a2a"`
 	TotalLatencyMs uint64           `json:"total_latency_ms"`
+	ConversationID string           `json:"conversation_id,omitempty"`
 }
 
 // ─── OpenAI 兼容 /chat/completions ─────────────────────────────────────────
@@ -314,6 +319,335 @@ func ChatCompletion(cfg OpenAIConfig, messages []ChatMessage) (OpenAIChatResult,
 	return res, nil
 }
 
+// ─── OpenAI 兼容流式 /chat/completions（SSE，可取消） ───────────────────────
+
+type openAIStreamChunk struct {
+	Model   string          `json:"model"`
+	Error   json.RawMessage `json:"error"`
+	Choices []struct {
+		Index        int    `json:"index"`
+		FinishReason string `json:"finish_reason"`
+		Delta        struct {
+			Role             string `json:"role"`
+			Content          string `json:"content"`
+			ReasoningContent string `json:"reasoning_content"`
+			Reasoning        string `json:"reasoning"`
+		} `json:"delta"`
+		// 少数兼容网关在流式末包以 message 而不是 delta 返回完整文本。
+		Message struct {
+			Content string `json:"content"`
+		} `json:"message"`
+	} `json:"choices"`
+	Usage struct {
+		PromptTokens            int `json:"prompt_tokens"`
+		CompletionTokens        int `json:"completion_tokens"`
+		TotalTokens             int `json:"total_tokens"`
+		CompletionTokensDetails struct {
+			ReasoningTokens int `json:"reasoning_tokens"`
+		} `json:"completion_tokens_details"`
+	} `json:"usage"`
+}
+
+// ChatCompletionStream 以 stream:true 请求 OpenAI 兼容接口，并按 delta 实时回调：
+// onDelta(content增量, reasoning增量)。ctx 取消会中断正在读取的 HTTP 流。
+// 若兼容端点忽略 stream 参数直接返回普通 JSON，会自动回退按非流式响应解析。
+func ChatCompletionStream(ctx context.Context, cfg OpenAIConfig, messages []ChatMessage, onDelta func(contentDelta, reasoningDelta string)) (OpenAIChatResult, error) {
+	start := time.Now()
+	var res OpenAIChatResult
+	fail := func(err error) (OpenAIChatResult, error) {
+		if err != nil {
+			res.Error = err.Error()
+		}
+		res.LatencyMs = uint64(time.Since(start).Milliseconds())
+		return res, err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	endpoint, err := resolveChatEndpoint(cfg.BaseURL)
+	if err != nil {
+		return fail(err)
+	}
+	model := strings.TrimSpace(cfg.Model)
+	if model == "" {
+		return fail(fmt.Errorf("模型名不能为空"))
+	}
+	if len(messages) == 0 {
+		return fail(fmt.Errorf("消息列表不能为空"))
+	}
+	norm := make([]ChatMessage, 0, len(messages))
+	for i, m := range messages {
+		role := strings.ToLower(strings.TrimSpace(m.Role))
+		switch role {
+		case "system", "developer", "user", "assistant":
+		default:
+			return fail(fmt.Errorf("messages[%d] 的 role 非法: %q", i, m.Role))
+		}
+		norm = append(norm, ChatMessage{Role: role, Content: m.Content})
+	}
+	temp := float64(cfg.Temperature)
+	if math.IsNaN(temp) || math.IsInf(temp, 0) || temp < 0 || temp > 2 {
+		return fail(fmt.Errorf("temperature 必须在 0~2 之间"))
+	}
+	keyRef := strings.TrimSpace(cfg.APIKey)
+	key := ""
+	if keyRef != "" {
+		key = strings.TrimSpace(ResolveSecret(keyRef))
+		if key == "" && (strings.HasPrefix(keyRef, "env:") || strings.HasPrefix(keyRef, "file:")) {
+			return fail(fmt.Errorf("API Key 引用 %s 未解析到内容，请检查环境变量或密钥文件", keyRef))
+		}
+	}
+	payload := map[string]interface{}{
+		"model": model, "messages": norm, "temperature": cfg.Temperature, "stream": true,
+	}
+	if cfg.MaxTokens > 0 {
+		payload["max_tokens"] = cfg.MaxTokens
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return fail(fmt.Errorf("编码请求失败: %w", err))
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, openAIChatTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return fail(fmt.Errorf("构造请求失败: %w", err))
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "text/event-stream, application/json")
+	req.Header.Set("User-Agent", "a2amcp-tester/"+currentVersion)
+	if key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	client := newOpenAIHTTPClient(endpoint, openAIChatTimeout)
+	resp, err := client.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return fail(fmt.Errorf("请求已取消"))
+		}
+		return fail(fmt.Errorf("请求大模型接口失败: %s", redactSecret(err.Error(), key)))
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		respBody, _ := readLimitedBody(resp.Body, maxOpenAIChatBytes)
+		msg := ""
+		var env struct {
+			Error json.RawMessage `json:"error"`
+		}
+		if json.Unmarshal(respBody, &env) == nil && len(env.Error) > 0 {
+			msg = parseOpenAIErrorMessage(env.Error)
+		}
+		if msg == "" {
+			msg = parseOpenAIErrorMessage(respBody)
+		}
+		if msg == "" {
+			msg = "服务端未返回错误详情"
+		}
+		return fail(fmt.Errorf("大模型接口返回 HTTP %d: %s", resp.StatusCode, redactSecret(truncate(msg, 500), key)))
+	}
+
+	// 某些兼容服务忽略 stream:true，直接返回普通 JSON。
+	if mediaTypeOf(resp.Header.Get("Content-Type")) == "application/json" {
+		respBody, readErr := readLimitedBody(resp.Body, maxOpenAIChatBytes)
+		if readErr != nil {
+			return fail(fmt.Errorf("读取大模型响应失败: %s", redactSecret(readErr.Error(), key)))
+		}
+		var parsed struct {
+			Model   string          `json:"model"`
+			Error   json.RawMessage `json:"error"`
+			Choices []struct {
+				FinishReason string `json:"finish_reason"`
+				Message      struct {
+					Content          string `json:"content"`
+					ReasoningContent string `json:"reasoning_content"`
+				} `json:"message"`
+			} `json:"choices"`
+			Usage struct {
+				PromptTokens            int `json:"prompt_tokens"`
+				CompletionTokens        int `json:"completion_tokens"`
+				TotalTokens             int `json:"total_tokens"`
+				CompletionTokensDetails struct {
+					ReasoningTokens int `json:"reasoning_tokens"`
+				} `json:"completion_tokens_details"`
+			} `json:"usage"`
+		}
+		if err := json.Unmarshal(respBody, &parsed); err != nil {
+			return fail(fmt.Errorf("大模型响应不是合法 JSON: %s", redactSecret(truncate(string(respBody), 200), key)))
+		}
+		if msg := parseOpenAIErrorMessage(parsed.Error); msg != "" {
+			return fail(fmt.Errorf("大模型返回错误: %s", redactSecret(truncate(msg, 500), key)))
+		}
+		if len(parsed.Choices) == 0 {
+			return fail(fmt.Errorf("大模型响应缺少 choices"))
+		}
+		ch := parsed.Choices[0]
+		if strings.TrimSpace(ch.Message.Content) == "" {
+			return fail(fmt.Errorf("模型返回了空内容（finish_reason=%s）", ch.FinishReason))
+		}
+		if onDelta != nil {
+			if ch.Message.ReasoningContent != "" {
+				onDelta("", ch.Message.ReasoningContent)
+			}
+			onDelta(ch.Message.Content, "")
+		}
+		res.Success = true
+		res.Content = ch.Message.Content
+		res.ReasoningContent = ch.Message.ReasoningContent
+		res.Model = strings.TrimSpace(parsed.Model)
+		if res.Model == "" {
+			res.Model = model
+		}
+		res.FinishReason = strings.TrimSpace(ch.FinishReason)
+		res.PromptTokens = parsed.Usage.PromptTokens
+		res.CompletionTokens = parsed.Usage.CompletionTokens
+		res.ReasoningTokens = parsed.Usage.CompletionTokensDetails.ReasoningTokens
+		res.TotalTokens = parsed.Usage.TotalTokens
+		res.LatencyMs = uint64(time.Since(start).Milliseconds())
+		return res, nil
+	}
+
+	br := bufio.NewReaderSize(io.LimitReader(resp.Body, maxOpenAIChatBytes+1), 64*1024)
+	var total int64
+	var dataLines []string
+	var content, reasoning strings.Builder
+	var finishReason, respModel string
+	var usagePrompt, usageCompletion, usageReasoning, usageTotal int
+	done := false
+	dispatch := func() error {
+		if len(dataLines) == 0 {
+			return nil
+		}
+		data := strings.Join(dataLines, "\n")
+		dataLines = dataLines[:0]
+		trimmed := strings.TrimSpace(data)
+		if trimmed == "" || trimmed == "[DONE]" {
+			if trimmed == "[DONE]" {
+				done = true
+			}
+			return nil
+		}
+		var chunk openAIStreamChunk
+		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+			return fmt.Errorf("流式响应块不是合法 JSON: %s", redactSecret(truncate(trimmed, 160), key))
+		}
+		if msg := parseOpenAIErrorMessage(chunk.Error); msg != "" {
+			return fmt.Errorf("大模型返回错误: %s", redactSecret(truncate(msg, 500), key))
+		}
+		if chunk.Model != "" {
+			respModel = chunk.Model
+		}
+		if chunk.Usage.PromptTokens > 0 || chunk.Usage.TotalTokens > 0 || chunk.Usage.CompletionTokens > 0 {
+			usagePrompt, usageCompletion, usageTotal = chunk.Usage.PromptTokens, chunk.Usage.CompletionTokens, chunk.Usage.TotalTokens
+			usageReasoning = chunk.Usage.CompletionTokensDetails.ReasoningTokens
+		}
+		if len(chunk.Choices) == 0 {
+			return nil
+		}
+		ch := chunk.Choices[0]
+		// 某些网关把完整内容放在 message 中而非 delta。
+		if ch.Delta.Content == "" && len(chunk.Choices) > 0 && ch.Message.Content != "" {
+			// 仅在之前未收到正文时使用，避免重复累积。
+			if content.Len() == 0 {
+				content.WriteString(ch.Message.Content)
+				if onDelta != nil {
+					onDelta(ch.Message.Content, "")
+				}
+			}
+		}
+		if ch.Delta.Content != "" {
+			content.WriteString(ch.Delta.Content)
+			if onDelta != nil {
+				onDelta(ch.Delta.Content, "")
+			}
+		}
+		r := ch.Delta.ReasoningContent
+		if r == "" {
+			r = ch.Delta.Reasoning
+		}
+		if r != "" {
+			reasoning.WriteString(r)
+			if onDelta != nil {
+				onDelta("", r)
+			}
+		}
+		if fr := strings.TrimSpace(ch.FinishReason); fr != "" {
+			finishReason = fr
+			done = true
+		}
+		return nil
+	}
+
+	for !done {
+		line, readErr := br.ReadString('\n')
+		if len(line) > 0 {
+			total += int64(len(line))
+			if total > maxOpenAIChatBytes {
+				res.Content, res.ReasoningContent = content.String(), reasoning.String()
+				return fail(fmt.Errorf("流式响应超过大小上限 %d 字节", maxOpenAIChatBytes))
+			}
+			line = strings.TrimSuffix(line, "\n")
+			line = strings.TrimSuffix(line, "\r")
+			switch {
+			case line == "":
+				if derr := dispatch(); derr != nil {
+					res.Content, res.ReasoningContent = content.String(), reasoning.String()
+					return fail(derr)
+				}
+			case strings.HasPrefix(line, ":"):
+				// SSE 注释/心跳
+			default:
+				field, value := line, ""
+				if i := strings.IndexByte(line, ':'); i >= 0 {
+					field, value = line[:i], line[i+1:]
+					value = strings.TrimPrefix(value, " ")
+				}
+				if field == "data" {
+					dataLines = append(dataLines, value)
+				}
+			}
+		}
+		if readErr != nil {
+			if ctx.Err() != nil {
+				res.Content, res.ReasoningContent = content.String(), reasoning.String()
+				res.Model = respModel
+				return fail(fmt.Errorf("请求已取消"))
+			}
+			if readErr != io.EOF {
+				res.Content, res.ReasoningContent = content.String(), reasoning.String()
+				return fail(fmt.Errorf("读取大模型流式响应失败: %s", redactSecret(readErr.Error(), key)))
+			}
+			// EOF：处理最后一个未以空行结束的事件。
+			if derr := dispatch(); derr != nil {
+				res.Content, res.ReasoningContent = content.String(), reasoning.String()
+				return fail(derr)
+			}
+			break
+		}
+	}
+
+	res.Content = content.String()
+	res.ReasoningContent = reasoning.String()
+	if respModel != "" {
+		res.Model = respModel
+	} else {
+		res.Model = model
+	}
+	res.FinishReason = finishReason
+	res.PromptTokens, res.CompletionTokens, res.ReasoningTokens, res.TotalTokens = usagePrompt, usageCompletion, usageReasoning, usageTotal
+	if strings.TrimSpace(res.Content) == "" {
+		if res.ReasoningContent != "" {
+			return fail(fmt.Errorf("模型只返回了推理内容，没有返回正文（finish_reason=%s）；请增大 max_tokens 或留空使用服务端默认值", finishReason))
+		}
+		if finishReason == "length" && usageReasoning > 0 {
+			return fail(fmt.Errorf("模型未返回正文：finish_reason=length，completion_tokens=%d 中有 %d 个 reasoning_tokens，请增大 max_tokens（如 512 或更高）或留空使用服务端默认值", usageCompletion, usageReasoning))
+		}
+		return fail(fmt.Errorf("模型流式响应未返回正文内容（finish_reason=%s）", finishReason))
+	}
+	res.Success = true
+	res.LatencyMs = uint64(time.Since(start).Milliseconds())
+	return res, nil
+}
+
 // ─── A2A message/send（支持异步任务轮询） ───────────────────────────────────
 
 func normalizeA2AState(state string) string {
@@ -340,6 +674,14 @@ func a2aStateNeedsExternalAction(state string) bool {
 // SendA2AMessage 发现 Agent Card、带上同源保护后的凭据发送 message/send；
 // 若返回 submitted/working 等异步 Task 且带 task id，则按 tasks/get 轮询到终态。
 func SendA2AMessage(baseURL, authHeader, text string) (A2AMessageResult, error) {
+	return sendA2AMessageContext(context.Background(), baseURL, authHeader, text)
+}
+
+// sendA2AMessageContext 是可取消版本；ctx 取消时立即中断 HTTP 请求和轮询等待。
+func sendA2AMessageContext(ctx context.Context, baseURL, authHeader, text string) (A2AMessageResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	start := time.Now()
 	res := A2AMessageResult{Log: []string{}}
 	fail := func(err error) (A2AMessageResult, error) {
@@ -363,7 +705,7 @@ func SendA2AMessage(baseURL, authHeader, text string) (A2AMessageResult, error) 
 	var cardLogs []string
 	for _, p := range CARD_PATHS {
 		cardURL := base + p
-		req, err := http.NewRequest(http.MethodGet, cardURL, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, cardURL, nil)
 		if err != nil {
 			cardLogs = append(cardLogs, fmt.Sprintf("  Agent Card 地址无效: %v", err))
 			continue
@@ -374,6 +716,9 @@ func SendA2AMessage(baseURL, authHeader, text string) (A2AMessageResult, error) 
 		}
 		resp, err := client.Do(req)
 		if err != nil {
+			if ctx.Err() != nil {
+				return fail(fmt.Errorf("已取消 A2A Agent Card 发现"))
+			}
 			cardLogs = append(cardLogs, fmt.Sprintf("  %s 连接失败: %v", p, err))
 			continue
 		}
@@ -425,7 +770,10 @@ func SendA2AMessage(baseURL, authHeader, text string) (A2AMessageResult, error) 
 
 	var a2aRes A2AResult
 	res.Log = append(res.Log, fmt.Sprintf("发送 message/send 到 %s（转发大模型生成的 %d 字符回答）", endpoint, len([]rune(text))))
-	if err := rpcPost(client, endpoint, rpcAuth, "message/send", map[string]interface{}{"message": buildMessage(text)}, &a2aRes); err != nil {
+	if err := rpcPostContext(ctx, client, endpoint, rpcAuth, "message/send", map[string]interface{}{"message": buildMessage(text)}, &a2aRes); err != nil {
+		if ctx.Err() != nil {
+			return fail(fmt.Errorf("已取消等待 A2A message/send 响应"))
+		}
 		res.Log = append(res.Log, "  ❌ "+err.Error())
 		return fail(fmt.Errorf("message/send 失败: %v", err))
 	}
@@ -471,14 +819,26 @@ func SendA2AMessage(baseURL, authHeader, text string) (A2AMessageResult, error) 
 			wait = remaining
 		}
 		if wait > 0 {
-			time.Sleep(wait)
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return fail(fmt.Errorf("已取消等待 A2A 任务 %s", res.TaskID))
+			case <-timer.C:
+			}
+		}
+		if ctx.Err() != nil {
+			return fail(fmt.Errorf("已取消等待 A2A 任务 %s", res.TaskID))
 		}
 		polls++
 		if polls == 1 || polls%10 == 0 {
 			res.Log = append(res.Log, fmt.Sprintf("轮询 tasks/get（第 %d 次，当前状态 %s）", polls, res.TaskState))
 		}
 		var poll A2AResult
-		if err := rpcPost(client, endpoint, rpcAuth, "tasks/get", map[string]interface{}{"id": res.TaskID}, &poll); err != nil {
+		if err := rpcPostContext(ctx, client, endpoint, rpcAuth, "tasks/get", map[string]interface{}{"id": res.TaskID}, &poll); err != nil {
+			if ctx.Err() != nil {
+				return fail(fmt.Errorf("已取消等待 A2A 任务 %s", res.TaskID))
+			}
 			res.Log = append(res.Log, "  ❌ tasks/get: "+err.Error())
 			return fail(fmt.Errorf("查询 A2A 任务 %s 失败: %v", res.TaskID, err))
 		}
@@ -534,8 +894,16 @@ func normalizeChatHistory(history []ChatMessage) []ChatMessage {
 
 // ChatAndSendA2A 执行完整链路：可选 system_prompt + 历史 + 用户输入 → 大模型 → A2A Agent。
 func ChatAndSendA2A(model OpenAIConfig, agent A2AAgentConfig, prompt string, history []ChatMessage) ChatAndSendResult {
+	return chatAndSendA2A(context.Background(), model, agent, prompt, history, false, nil)
+}
+
+// chatAndSendA2A 是完整链路内部实现：stream=true 时使用 SSE 实时回调 onDelta，ctx 可随时取消。
+func chatAndSendA2A(ctx context.Context, model OpenAIConfig, agent A2AAgentConfig, prompt string, history []ChatMessage, stream bool, onDelta func(contentDelta, reasoningDelta string)) ChatAndSendResult {
 	start := time.Now()
 	res := ChatAndSendResult{Prompt: prompt, Stage: "llm"}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	finish := func() ChatAndSendResult {
 		res.TotalLatencyMs = uint64(time.Since(start).Milliseconds())
 		return res
@@ -551,17 +919,34 @@ func ChatAndSendA2A(model OpenAIConfig, agent A2AAgentConfig, prompt string, his
 	messages = append(messages, normalizeChatHistory(history)...)
 	messages = append(messages, ChatMessage{Role: "user", Content: prompt})
 
-	llmRes, err := ChatCompletion(model, messages)
+	var llmRes OpenAIChatResult
+	var err error
+	if stream {
+		llmRes, err = ChatCompletionStream(ctx, model, messages, onDelta)
+	} else {
+		llmRes, err = ChatCompletion(model, messages)
+	}
 	res.LLM = llmRes
 	if err != nil {
+		if ctx.Err() != nil {
+			res.Canceled = true
+		}
 		res.Error = "大模型调用失败: " + err.Error()
 		return finish()
 	}
 	res.Stage = "a2a"
+	if ctx.Err() != nil {
+		res.Canceled = true
+		res.Error = "大模型已生成回答，但对话已取消，未转发给 A2A Agent"
+		return finish()
+	}
 	authHeader := agent.Auth.BearerHeader()
-	a2aRes, err := SendA2AMessage(agent.URL, authHeader, strings.TrimSpace(llmRes.Content))
+	a2aRes, err := sendA2AMessageContext(ctx, agent.URL, authHeader, strings.TrimSpace(llmRes.Content))
 	res.A2A = a2aRes
 	if err != nil {
+		if ctx.Err() != nil {
+			res.Canceled = true
+		}
 		res.Error = "大模型已生成回答，但转发到 A2A Agent 失败: " + err.Error()
 		return finish()
 	}
@@ -573,7 +958,9 @@ func ChatAndSendA2A(model OpenAIConfig, agent A2AAgentConfig, prompt string, his
 // FormatReport 生成可放入 HTML 报告/CLI 文本的结构化结果描述。
 func (r ChatAndSendResult) FormatReport() string {
 	var b strings.Builder
-	if r.Success {
+	if r.Canceled {
+		b.WriteString("⚪ 大模型 → A2A 对话已取消\n")
+	} else if r.Success {
 		b.WriteString("✅ 大模型 → A2A 对话成功\n")
 	} else {
 		b.WriteString("❌ 大模型 → A2A 对话失败\n")

@@ -13,7 +13,7 @@
 | MCP 测试 | `initialize` 握手、版本协商与回退、capabilities 判断、tools/resources/prompts 分页拉全、`tools/call` 试调用 |
 | **MCP OAuth** | **完整授权链路：401 探测 → RFC 9728 资源元数据 → RFC 8414 授权服务器元数据 → RFC 7591 动态注册(DCR) → RFC 7636 PKCE(S256) → 授权码换 token → 自动刷新** |
 | A2A 测试 | Agent Card 发现、`message/send`、`message/stream`（含状态序列） |
-| **大模型 → A2A 对话** | **在 OpenAI 页选择模型配置和 A2A Agent，先调用 OpenAI 兼容 `/chat/completions` 生成回答，再自动以 A2A `message/send` 转发给 Agent；支持多轮上下文、异步 Task 轮询、同步显示两段回复** |
+| **大模型 → A2A 对话** | **在 OpenAI 页选择模型配置和 A2A Agent，以 SSE 流式调用 OpenAI 兼容 `/chat/completions` 实时显示回答，再自动以 A2A `message/send` 转发给 Agent；支持取消生成、异步 Task 轮询、本地持久化多会话、包含 A2A 回复的双向多轮上下文** |
 | **连接器校验** | **支持 WorkBuddy / TeleAgent(TA) 两套规范**，上传 Connector zip 离线校验：包结构、元信息、MCP/CLI 配置、凭证表单、Skill 文档、安全扫描、版本兼容性 |
 | 凭据 | Bearer（支持 `env:变量名` 引用）、OAuth 授权（凭据持久化到配置） |
 | 环境 | `profile`（默认 `stable`，可设 dev/pre/prod）常驻显示，生产环境执行需二次确认 |
@@ -177,7 +177,7 @@ GUI 顶部「检查更新」会查 GitHub 最新 Release：
 {
   "schema_version": 2,
   "profile": "stable",
-  "tool_version": "0.13.0",
+  "tool_version": "0.14.0",
   "protocol_versions": ["2026-07-28", "2025-11-25"],
   "mcp_servers": [
     {
@@ -217,10 +217,13 @@ GUI 顶部「检查更新」会查 GitHub 最新 Release：
 
 在 GUI 的「OpenAI」页添加模型配置（Base URL、模型名、API Key、temperature、max_tokens、可选 System Prompt），再在下方选择模型和 A2A Agent，输入内容即可：
 
-1. 调用 `{base_url}/chat/completions`（自动兼容 Base URL 末尾是否带 `/v1`、`/`、或已写完整的 `/chat/completions`）；API Key 只在调用瞬间解析，不写入结果、日志或报告。
-2. 把模型生成的回答作为文本消息发送给 Agent Card 声明的 JSON-RPC 端点（跨源/降级端点不会附带 Authorization）。
-3. 如果 Agent 返回 `submitted`/`working` 异步 Task，会按 `tasks/get` 轮询到 `completed`/`failed`/`canceled`/`rejected` 等终态；`input-required`/`auth-required` 会提示需要人工处理。
-4. 页面逐轮展示用户输入、大模型回答、A2A Agent 回复及耗时/token 用量；同一模型和 Agent 的成功轮次会作为多轮上下文继续发送。结果也会写入报告条目和测试历史。
+1. 以 `stream:true` 调用 `{base_url}/chat/completions`（自动兼容 Base URL 末尾是否带 `/v1`、`/`、或已写完整的 `/chat/completions`），通过 SSE 实时显示正文增量；若服务端忽略 `stream` 返回普通 JSON 会自动回退解析。API Key 只在调用瞬间解析，不写入结果、日志、会话或报告。
+2. 生成过程中可点击「取消生成」，会立即中断大模型流读取或正在等待的 A2A 请求/任务轮询；已输出的部分内容会保留展示。
+3. 把模型生成的回答作为文本消息发送给 Agent Card 声明的 JSON-RPC 端点（跨源/降级端点不会附带 Authorization）。
+4. 如果 Agent 返回 `submitted`/`working` 异步 Task，会按 `tasks/get` 轮询到 `completed`/`failed`/`canceled`/`rejected` 等终态；`input-required`/`auth-required` 会提示需要人工处理。
+5. 每轮对话自动持久化到配置目录的 `reports/conversations/<会话ID>.json`，页面支持历史会话下拉切换、新建对话、删除当前会话；会话文件只保存脱敏后的模型/Agent 标签与结果，不保存任何 API Key/Token。
+6. 多轮上下文由后端从持久化会话还原：除用户输入与大模型上轮输出外，还会把上一轮 **A2A Agent 的真实回复**一并提供给模型，形成双向上下文；同一会话绑定首次选择的模型与 Agent，切换需新建对话。
+7. 页面逐轮展示用户输入、实时/最终大模型回答、A2A Agent 回复及耗时/token 用量；结果也会写入报告条目和测试历史（报告/历史保留每个模型+Agent 组合的最新一轮，完整多轮保存在会话文件中）。
 
 > 带 reasoning 的模型（例如 DeepSeek 系列）会把部分 `completion_tokens` 用于内部推理。`max_tokens` 过小可能只消耗推理 token 而没有正文，建议留空（使用服务端默认值）或设置为 512 及以上。
 
@@ -265,6 +268,7 @@ GUI 顶部「检查更新」会查 GitHub 最新 Release：
 | `connector_ta.go` | TeleAgent 规范规则定义（`_cn`、无 server_auth、skill-only、私有字段管控） |
 | `a2a.go` | A2A 卡片 / message/send / stream 状态序列 / 报告 |
 | `openai.go` | **OpenAI 兼容 `/chat/completions` 调用、大模型 → A2A 转发、异步 Task 轮询与结构化结果** |
+| `conversation.go` | **对话会话持久化（reports/conversations/）、多会话列表/读取/重命名/删除、双向多轮上下文还原** |
 | `server.go` | 内置 MCP Server（net/http / 鉴权 / 限流 / 端口回退） |
 | `report.go` | HTML 报告渲染 / history |
 | `cli.go` | CLI 模式 |
