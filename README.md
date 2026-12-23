@@ -236,7 +236,7 @@ GUI 顶部「检查更新」会查 GitHub 最新 Release：
 | `--cli tool <mcp_url> <tool> [--args JSON] [--token T]` | 调用 MCP 工具（先初始化握手，支持 JSON 参数） |
 | `--cli task <a2a_url> <task_id> [--token T] [--cancel] [--json]` | 查询 A2A 任务状态/回复；加 `--cancel` 请求取消任务 |
 | `--cli tasks <a2a_url> [--token T] [--context ID] [--page-size N] [--page-token P] [--json]` | 列出 A2A 任务，可按 context 过滤与分页 |
-| `--cli history [--limit N] [--json] [--kind MCP\|A2A\|OpenAI] [--failed] [--search TEXT] [--clear]` | 查看/筛选测试历史（默认最近 20 条，支持 JSON 输出）；`--clear` 清空历史文件 |
+| `--cli history [--limit N] [--json] [--kind MCP\|A2A\|OpenAI] [--profile NAME] [--failed] [--search TEXT] [--clear]` | 查看/筛选测试历史（默认最近 20 条，支持 JSON 输出）；`--clear` 清空历史文件 |
 | `--cli openai <base_url> <model> <api_key> [--stream] [--prompt TEXT]` | 调用 OpenAI 兼容 `/chat/completions` 做连通性验证；`--stream` 实时打印 SSE 正文 |
 | `--cli chat <base_url> <model> <api_key> <a2a_url> <prompt>` | 大模型生成回答并转发给 A2A Agent，打印两段回复与耗时/token |
 | `--cli oauth <url>` | 执行 OAuth 授权（发现→DCR→PKCE→换 token），可加 `--save` 写入配置 |

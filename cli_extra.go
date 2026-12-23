@@ -260,7 +260,7 @@ func runCLITool(args []string) int {
 // runCLIHistory 实现 --cli history [--limit N] [--json] [--kind K] [--failed] [--search TEXT] [--clear]。
 func runCLIHistory(args []string) int {
 	limit, jsonOut, failedOnly, clear := 20, false, false, false
-	kind, search := "", ""
+	kind, search, profile := "", "", ""
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--limit":
@@ -295,6 +295,13 @@ func runCLIHistory(args []string) int {
 			}
 			search = strings.ToLower(strings.TrimSpace(args[i+1]))
 			i++
+		case "--profile":
+			if i+1 >= len(args) {
+				fmt.Fprintln(os.Stderr, "--profile 缺少值")
+				return 2
+			}
+			profile = strings.TrimSpace(args[i+1])
+			i++
 		default:
 			fmt.Fprintf(os.Stderr, "未知参数: %s\n", args[i])
 			return 2
@@ -309,13 +316,16 @@ func runCLIHistory(args []string) int {
 		return 0
 	}
 	rows := ReadHistory(100000)
-	if failedOnly || kind != "" || search != "" {
+	if failedOnly || kind != "" || search != "" || profile != "" {
 		filtered := make([]HistoryRow, 0, len(rows))
 		for _, r := range rows {
 			if failedOnly && r.Connected {
 				continue
 			}
 			if kind != "" && strings.ToUpper(r.Kind) != kind {
+				continue
+			}
+			if profile != "" && r.Profile != profile {
 				continue
 			}
 			if search != "" && !strings.Contains(strings.ToLower(r.Name+" "+r.URL+" "+r.Profile), search) {
