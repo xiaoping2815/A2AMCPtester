@@ -1,9 +1,9 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react'
-import { ConfigProvider, Layout, Tabs, Table, Button, Modal, Form, Input, InputNumber, Select, Card, Tag, Space, Typography, message, Empty, Divider, Alert } from 'antd'
+import { ConfigProvider, Layout, Tabs, Table, Button, Modal, Form, Input, InputNumber, Select, Switch, Card, Tag, Space, Typography, message, Empty, Divider, Alert } from 'antd'
 import {
   PlusOutlined, DeleteOutlined, PlayCircleOutlined, ToolOutlined,
   ExportOutlined, ApiOutlined, ThunderboltOutlined, HistoryOutlined,
-  SyncOutlined, FolderOpenOutlined,
+  SyncOutlined, FolderOpenOutlined, SettingOutlined,
 } from '@ant-design/icons'
 import zhCN from 'antd/locale/zh_CN'
 
@@ -95,6 +95,60 @@ const authLabel = (a) => {
   if (a.type === 'oauth') return a.oauth?.access_token ? 'OAuth ✓' : 'OAuth(未授权)'
   return '无'
 }
+
+// 期望校验四态（通过 / 警告 / 失败 / 未验证）；无判定时回退到旧的“✅/❌”文本推断
+const renderVerdictTag = (verdict, text) => {
+  const meta = {
+    pass: { color: 'success', label: '✅ 通过' },
+    warn: { color: 'warning', label: '⚠️ 警告' },
+    fail: { color: 'error', label: '❌ 失败' },
+    unverified: { color: 'default', label: '○ 未验证' },
+  }[verdict]
+  if (meta) return <Tag color={meta.color}>{meta.label}</Tag>
+  if (text?.includes('✅')) return <Tag color="success">成功</Tag>
+  if (text?.includes('❌')) return <Tag color="error">失败</Tag>
+  return <Tag>未测</Tag>
+}
+
+const splitTags = (list) => (Array.isArray(list) ? list.map(x => String(x).trim()).filter(Boolean) : [])
+
+const mcpExpectToForm = (exp) => ({
+  protocol_version: exp?.protocol_version || '',
+  required_tools: splitTags(exp?.required_tools),
+  forbidden_tools: splitTags(exp?.forbidden_tools),
+  min_tools: Number(exp?.min_tools) || 0,
+  required_resources: splitTags(exp?.required_resources),
+  required_prompts: splitTags(exp?.required_prompts),
+  max_latency_ms: Number(exp?.max_latency_ms) || 0,
+})
+
+const formToMcpExpect = (v) => ({
+  protocol_version: (v.protocol_version || '').trim(),
+  required_tools: splitTags(v.required_tools),
+  forbidden_tools: splitTags(v.forbidden_tools),
+  min_tools: Number(v.min_tools) || 0,
+  required_resources: splitTags(v.required_resources),
+  required_prompts: splitTags(v.required_prompts),
+  max_latency_ms: Number(v.max_latency_ms) || 0,
+})
+
+const a2aExpectToForm = (exp) => ({
+  protocol_version: exp?.protocol_version || '',
+  required_skills: splitTags(exp?.required_skills),
+  require_streaming: !!exp?.require_streaming,
+  require_message: !!exp?.require_message,
+  response_contains: exp?.response_contains || '',
+  max_latency_ms: Number(exp?.max_latency_ms) || 0,
+})
+
+const formToA2aExpect = (v) => ({
+  protocol_version: (v.protocol_version || '').trim(),
+  required_skills: splitTags(v.required_skills),
+  require_streaming: !!v.require_streaming,
+  require_message: !!v.require_message,
+  response_contains: (v.response_contains || '').trim(),
+  max_latency_ms: Number(v.max_latency_ms) || 0,
+})
 
 const copyText = async (t) => {
   try {
@@ -284,6 +338,11 @@ function MCPPage({ config, onRefresh }) {
   const deletingRef = useRef(null)
   const [testingId, setTestingId] = useState(null)
   const testingRef = useRef(null)
+  const [verdicts, setVerdicts] = useState({})
+  const [expectOpen, setExpectOpen] = useState(false)
+  const [expectIndex, setExpectIndex] = useState(-1)
+  const [expectSaving, setExpectSaving] = useState(false)
+  const [expectForm] = Form.useForm()
   // OAuth 授权弹窗状态
   const [oauthOpen, setOauthOpen] = useState(false)
   const [oauthInfo, setOauthInfo] = useState({ state: 'idle', authURL: '', redirect: '', progress: '' })
@@ -297,8 +356,11 @@ function MCPPage({ config, onRefresh }) {
   const loadResults = useCallback(async () => {
     const list = Array.isArray(config.mcp_servers) ? config.mcp_servers : []
     const r = {}
+    const v = {}
     for (const s of list) { r[s.id] = await call('GetResult', s.id) }
+    for (const s of list) { v[s.id] = await call('GetVerdict', s.id) }
     setResults(r)
+    setVerdicts(v)
     const o = {}
     for (let i = 0; i < list.length; i++) {
       o[list[i].id] = await call('GetOAuthStatus', i)
@@ -382,7 +444,11 @@ function MCPPage({ config, onRefresh }) {
       const msg = await call('TestMCP', i)
       if (msg?.startsWith('⚠')) { message.warning(msg); return }
       if (msg) { message.error(msg); return }
-      message.success('测试完成')
+      const verdict = await call('GetVerdict', id)
+      if (verdict === 'fail') message.error('测试完成，但期望校验未通过')
+      else if (verdict === 'warn') message.warning('测试完成，期望校验有警告')
+      else if (verdict === 'unverified') message.info('测试完成（未配置期望，判定为未验证）')
+      else message.success('测试完成，期望校验通过')
       await loadResults()
     } finally {
       testingRef.current = null
@@ -525,15 +591,59 @@ function MCPPage({ config, onRefresh }) {
     Modal.info({ title: '调用结果', content: <pre style={{ whiteSpace: 'pre-wrap', fontSize: 12 }}>{r}</pre>, width: 600 })
   }
 
+  const openExpect = (r, i) => {
+    if (busy) return
+    setExpectIndex(i)
+    expectForm.setFieldsValue(mcpExpectToForm(r.expect))
+    setExpectOpen(true)
+  }
+
+  const closeExpect = () => {
+    if (expectSaving) return
+    setExpectOpen(false)
+    setExpectIndex(-1)
+  }
+
+  const refreshAfterExpect = async () => {
+    try { await onRefreshRef.current?.() } catch { /* 刷新失败不阻塞 */ }
+    await loadResultsRef.current?.()
+  }
+
+  const saveExpect = async () => {
+    if (expectSaving || expectIndex < 0) return
+    let v
+    try { v = await expectForm.validateFields() } catch { return }
+    setExpectSaving(true)
+    try {
+      const err = await call('SetMCPExpectation', expectIndex, formToMcpExpect(v))
+      if (err) { message.error(typeof err === 'string' ? err : String(err)); return }
+      message.success('期望已保存，旧结果已清除，请重新测试')
+      setExpectOpen(false)
+      setExpectIndex(-1)
+      await refreshAfterExpect()
+    } finally { setExpectSaving(false) }
+  }
+
+  const clearExpect = async () => {
+    if (expectSaving || expectIndex < 0) return
+    setExpectSaving(true)
+    try {
+      const err = await call('SetMCPExpectation', expectIndex, {})
+      if (err) { message.error(typeof err === 'string' ? err : String(err)); return }
+      message.success('已清除期望，判定将回到未验证')
+      setExpectOpen(false)
+      setExpectIndex(-1)
+      await refreshAfterExpect()
+    } finally { setExpectSaving(false) }
+  }
+
   const toolTargetIndex = toolTargetId === null ? -1 : serverList.findIndex(s => s.id === toolTargetId)
   const toolTarget = toolTargetIndex >= 0 ? serverList[toolTargetIndex] : null
-  const busy = deletingId !== null || testingId !== null
+  const busy = deletingId !== null || testingId !== null || expectSaving
 
   const columns = [
-    { title: '状态', dataIndex: 'status', width: 74, render: (_, r) => {
-      const txt = results[r.id] || ''
-      return txt.includes('✅') ? <Tag color="success">成功</Tag> : txt.includes('❌') ? <Tag color="error">失败</Tag> : <Tag>未测</Tag>
-    }},
+    { title: '期望判定', dataIndex: 'status', width: 100, render: (_, r) => renderVerdictTag(verdicts[r.id] || '', results[r.id] || '') },
+    { title: '期望', dataIndex: 'expect', width: 64, render: (_, r) => r.expect ? <Tag color="blue">已配置</Tag> : <Tag>未配置</Tag> },
     { title: '名称', dataIndex: 'name', width: 120, ellipsis: true },
     { title: 'URL', dataIndex: 'url', ellipsis: true },
     { title: '鉴权', dataIndex: 'auth', width: 128, render: (a, r) => {
@@ -544,7 +654,7 @@ function MCPPage({ config, onRefresh }) {
       }
       return authLabel(a)
     }},
-    { title: '操作', width: 290, render: (_, r, i) => (
+    { title: '操作', width: 340, render: (_, r, i) => (
       <Space size="small" wrap>
         <Button type="primary" size="small" icon={<PlayCircleOutlined />} loading={testingId === r.id} disabled={busy && testingId !== r.id} onClick={() => test(i, r.id)}>测试</Button>
         {r.auth?.type === 'oauth' && (
@@ -554,6 +664,7 @@ function MCPPage({ config, onRefresh }) {
           <Button size="small" disabled={busy} onClick={() => refreshToken(i)}>刷新</Button>
         )}
         <Button size="small" icon={<ToolOutlined />} disabled={busy} onClick={() => setToolTargetId(r.id)}>调用</Button>
+        <Button size="small" icon={<SettingOutlined />} disabled={busy} onClick={() => openExpect(r, i)}>期望</Button>
         <Button size="small" danger icon={<DeleteOutlined />} loading={deletingId === r.id} disabled={busy && deletingId !== r.id} onClick={() => del(r, i)} />
       </Space>
     )},
@@ -627,6 +738,25 @@ function MCPPage({ config, onRefresh }) {
           </Form>
       </Modal>
 
+      <Modal title={`设置期望校验（${serverList[expectIndex]?.name || ''}）`} open={expectOpen} onCancel={closeExpect} width={620}
+        footer={<Space style={{ display: 'flex', justifyContent: 'space-between', width: '100%' }}>
+          <Button danger onClick={clearExpect} loading={expectSaving}>清除期望</Button>
+          <Space><Button onClick={closeExpect} disabled={expectSaving}>取消</Button><Button type="primary" onClick={saveExpect} loading={expectSaving}>保存期望</Button></Space>
+        </Space>}>
+        <Form form={expectForm} layout="vertical">
+          <Alert type="info" showIcon style={{ marginBottom: 12 }} message="保存期望不会自动测试；保存后该目标旧结果会被清除，请重新点击「测试」得到新判定。留空/0 表示不校验该项。" />
+          <Form.Item name="protocol_version" label="期望协商协议版本（可选）"><Input placeholder="例如 2025-11-25" /></Form.Item>
+          <Form.Item name="required_tools" label="必需工具（回车或逗号分隔；全部必须存在）"><Select mode="tags" tokenSeparators={[',', '，']} placeholder="例如 echo" /></Form.Item>
+          <Form.Item name="forbidden_tools" label="禁止工具（出现任意一个即失败）"><Select mode="tags" tokenSeparators={[',', '，']} placeholder="例如 rm, exec" /></Form.Item>
+          <Form.Item name="required_resources" label="必需资源（URI 或名称，全部必须存在）"><Select mode="tags" tokenSeparators={[',', '，']} /></Form.Item>
+          <Form.Item name="required_prompts" label="必需提示模板名称（全部必须存在）"><Select mode="tags" tokenSeparators={[',', '，']} /></Form.Item>
+          <Space size="large" wrap>
+            <Form.Item name="min_tools" label="工具数量下限"><InputNumber min={0} precision={0} style={{ width: 140 }} /></Form.Item>
+            <Form.Item name="max_latency_ms" label="最大耗时 ms（超出仅警告）"><InputNumber min={0} precision={0} style={{ width: 180 }} /></Form.Item>
+          </Space>
+        </Form>
+      </Modal>
+
       <Modal
         title="OAuth 授权"
         open={oauthOpen}
@@ -679,14 +809,22 @@ function A2APage({ config, onRefresh }) {
   const deletingRef = useRef(null)
   const [testingId, setTestingId] = useState(null)
   const testingRef = useRef(null)
+  const [verdicts, setVerdicts] = useState({})
+  const [expectOpen, setExpectOpen] = useState(false)
+  const [expectIndex, setExpectIndex] = useState(-1)
+  const [expectSaving, setExpectSaving] = useState(false)
+  const [expectForm] = Form.useForm()
 
   const agentList = Array.isArray(config.a2a_agents) ? config.a2a_agents : []
 
   const loadResults = useCallback(async () => {
     const list = Array.isArray(config.a2a_agents) ? config.a2a_agents : []
     const r = {}
+    const v = {}
     for (const a of list) { r[a.id] = await call('GetResult', a.id) }
+    for (const a of list) { v[a.id] = await call('GetVerdict', a.id) }
     setResults(r)
+    setVerdicts(v)
   }, [config])
 
   useEffect(() => { loadResults() }, [loadResults])
@@ -702,7 +840,11 @@ function A2APage({ config, onRefresh }) {
       const msg = await call('TestA2A', i)
       if (msg?.startsWith('⚠')) { message.warning(msg); return }
       if (msg) { message.error(msg); return }
-      message.success('测试完成')
+      const verdict = await call('GetVerdict', id)
+      if (verdict === 'fail') message.error('测试完成，但期望校验未通过')
+      else if (verdict === 'warn') message.warning('测试完成，期望校验有警告')
+      else if (verdict === 'unverified') message.info('测试完成（未配置期望，判定为未验证）')
+      else message.success('测试完成，期望校验通过')
       await loadResults()
     } finally {
       testingRef.current = null
@@ -772,19 +914,64 @@ function A2APage({ config, onRefresh }) {
     }
   }
 
-  const busy = deletingId !== null || testingId !== null
+  const openExpect = (r, i) => {
+    if (busy) return
+    setExpectIndex(i)
+    expectForm.setFieldsValue(a2aExpectToForm(r.expect))
+    setExpectOpen(true)
+  }
+
+  const closeExpect = () => {
+    if (expectSaving) return
+    setExpectOpen(false)
+    setExpectIndex(-1)
+  }
+
+  const refreshAfterExpect = async () => {
+    try { await onRefreshRef.current?.() } catch { /* 刷新失败不阻塞 */ }
+    await loadResults()
+  }
+
+  const saveExpect = async () => {
+    if (expectSaving || expectIndex < 0) return
+    let v
+    try { v = await expectForm.validateFields() } catch { return }
+    setExpectSaving(true)
+    try {
+      const err = await call('SetA2AExpectation', expectIndex, formToA2aExpect(v))
+      if (err) { message.error(typeof err === 'string' ? err : String(err)); return }
+      message.success('期望已保存，旧结果已清除，请重新测试')
+      setExpectOpen(false)
+      setExpectIndex(-1)
+      await refreshAfterExpect()
+    } finally { setExpectSaving(false) }
+  }
+
+  const clearExpect = async () => {
+    if (expectSaving || expectIndex < 0) return
+    setExpectSaving(true)
+    try {
+      const err = await call('SetA2AExpectation', expectIndex, {})
+      if (err) { message.error(typeof err === 'string' ? err : String(err)); return }
+      message.success('已清除期望，判定将回到未验证')
+      setExpectOpen(false)
+      setExpectIndex(-1)
+      await refreshAfterExpect()
+    } finally { setExpectSaving(false) }
+  }
+
+  const busy = deletingId !== null || testingId !== null || expectSaving
 
   const columns = [
-    { title: '状态', dataIndex: 'status', width: 80, render: (_, r) => {
-      const txt = results[r.id] || ''
-      return txt.includes('✅') ? <Tag color="success">成功</Tag> : txt.includes('❌') ? <Tag color="error">失败</Tag> : <Tag>未测</Tag>
-    }},
+    { title: '期望判定', dataIndex: 'status', width: 104, render: (_, r) => renderVerdictTag(verdicts[r.id] || '', results[r.id] || '') },
+    { title: '期望', dataIndex: 'expect', width: 70, render: (_, r) => r.expect ? <Tag color="blue">已配置</Tag> : <Tag>未配置</Tag> },
     { title: '名称', dataIndex: 'name', width: 140, ellipsis: true },
     { title: 'URL', dataIndex: 'url', ellipsis: true },
     { title: '鉴权', dataIndex: 'auth', width: 80, render: a => authLabel(a) },
-    { title: '操作', width: 120, render: (_, r, i) => (
+    { title: '操作', width: 185, render: (_, r, i) => (
       <Space size="small">
         <Button type="primary" size="small" icon={<PlayCircleOutlined />} loading={testingId === r.id} disabled={busy && testingId !== r.id} onClick={() => test(i, r.id)}>测试</Button>
+        <Button size="small" icon={<SettingOutlined />} disabled={busy} onClick={() => openExpect(r, i)}>期望</Button>
         <Button size="small" danger icon={<DeleteOutlined />} loading={deletingId === r.id} disabled={busy && deletingId !== r.id} onClick={() => del(r, i)} />
       </Space>
     )},
@@ -824,6 +1011,24 @@ function A2APage({ config, onRefresh }) {
             <Form.Item name="auth" label="鉴权" initialValue="none"><Select options={[{value:'none',label:'无鉴权'},{value:'bearer',label:'Bearer'}]} /></Form.Item>
             <Form.Item name="token" label="Token（支持 env:）"><Input placeholder="env:TOKEN" /></Form.Item>
           </Form>
+      </Modal>
+
+      <Modal title={`设置期望校验（${agentList[expectIndex]?.name || ''}）`} open={expectOpen} onCancel={closeExpect} width={600}
+        footer={<Space style={{ display: 'flex', justifyContent: 'space-between', width: '100%' }}>
+          <Button danger onClick={clearExpect} loading={expectSaving}>清除期望</Button>
+          <Space><Button onClick={closeExpect} disabled={expectSaving}>取消</Button><Button type="primary" onClick={saveExpect} loading={expectSaving}>保存期望</Button></Space>
+        </Space>}>
+        <Form form={expectForm} layout="vertical">
+          <Alert type="info" showIcon style={{ marginBottom: 12 }} message="保存后旧结果会被清除，请重新点击「测试」。耗时超限只产生「警告」；其余不满足为「失败」。" />
+          <Form.Item name="protocol_version" label="期望协议版本（可选）"><Input placeholder="留空不校验" /></Form.Item>
+          <Form.Item name="required_skills" label="必需技能（填空卡片 Skill ID 或名称，回车/逗号分隔）"><Select mode="tags" tokenSeparators={[',', '，']} placeholder="例如 echo" /></Form.Item>
+          <Space size="large" wrap>
+            <Form.Item name="require_streaming" label="要求流式测试通过" valuePropName="checked"><Switch /></Form.Item>
+            <Form.Item name="require_message" label="要求 message/send 成功" valuePropName="checked"><Switch /></Form.Item>
+          </Space>
+          <Form.Item name="response_contains" label="响应文本必须包含（message/send）"><Input placeholder="例如 收到" /></Form.Item>
+          <Form.Item name="max_latency_ms" label="最大耗时 ms（0/留空不校验；超出仅警告）"><InputNumber min={0} precision={0} style={{ width: 200 }} /></Form.Item>
+        </Form>
       </Modal>
     </div>
   )
@@ -1518,7 +1723,7 @@ export_report    批量测试并导出 HTML 报告`}
         {history.length > 0 ? (
           history.map((h, i) => (
             <div key={i} style={{ fontSize: 12, fontFamily: 'ui-monospace, Consolas, monospace', padding: '4px 0', borderBottom: '1px solid #f0f0f0' }}>
-              {h.time}　{h.kind} {h.name}　{h.connected ? '✅' : '❌'}　{h.latency_ms} ms
+              {h.time}　{h.kind} {h.name}　{h.verdict ? `${h.verdict === 'pass' ? '✅ 通过' : h.verdict === 'warn' ? '⚠️ 警告' : h.verdict === 'fail' ? '❌ 失败' : '○ 未验证'}${h.assertions ? ` (${h.assertions} 条断言)` : ''}` : (h.connected ? '✅ 成功' : '❌ 失败')}　{h.latency_ms} ms
             </div>
           ))
         ) : <Empty description="暂无历史" />}

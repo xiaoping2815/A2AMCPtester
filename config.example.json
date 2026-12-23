@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "profile": "stable",
-  "tool_version": "0.16.0",
+  "tool_version": "0.17.0",
   "protocol_versions": ["2026-07-28", "2025-11-25"],
   "mcp_servers": [
     {
@@ -9,7 +9,14 @@
       "name": "demo-mcp",
       "url": "http://127.0.0.1:8000/mcp",
       "auth": { "type": "bearer", "token": "env:MCP_TOKEN" },
-      "protocol_version": "auto"
+      "protocol_version": "auto",
+      "expect": {
+        "protocol_version": "2025-11-25",
+        "required_tools": ["echo"],
+        "forbidden_tools": ["rm"],
+        "min_tools": 1,
+        "max_latency_ms": 3000
+      }
     }
   ],
   "a2a_agents": [
@@ -17,7 +24,14 @@
       "id": "a2a-demo",
       "name": "demo-agent",
       "url": "http://127.0.0.1:8001",
-      "auth": { "type": "none" }
+      "auth": { "type": "none" },
+      "expect": {
+        "required_skills": ["echo"],
+        "require_streaming": true,
+        "require_message": true,
+        "response_contains": "收到",
+        "max_latency_ms": 5000
+      }
     }
   ],
   "openai_configs": [

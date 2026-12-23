@@ -16,26 +16,38 @@ import (
 // ─── 数据模型 ───────────────────────────────────────────────────────────
 
 type ReportEntry struct {
-	Kind      string `json:"kind"`
-	Name      string `json:"name"`
-	URL       string `json:"url"`
-	Connected bool   `json:"connected"`
-	LatencyMs uint64 `json:"latency_ms"`
-	Report    string `json:"report"`
+	Kind      string        `json:"kind"`
+	Name      string        `json:"name"`
+	URL       string        `json:"url"`
+	Connected bool          `json:"connected"`
+	LatencyMs uint64        `json:"latency_ms"`
+	Report    string        `json:"report"`
+	Verdict   string        `json:"verdict,omitempty"`
+	Checks    []ExpectCheck `json:"checks,omitempty"`
 }
 
 func MCPReportEntry(name, url string, r *MCPResult) ReportEntry {
-	return ReportEntry{
+	e := ReportEntry{
 		Kind: "MCP", Name: name, URL: url,
 		Connected: r.Connected, LatencyMs: r.LatencyMs, Report: r.FormatReport(),
+		Verdict: r.Verdict, Checks: r.Checks,
 	}
+	if r.Verdict == VerdictFail {
+		e.Connected = false
+	}
+	return e
 }
 
 func A2AReportEntry(name, url string, r *A2AResult) ReportEntry {
-	return ReportEntry{
+	e := ReportEntry{
 		Kind: "A2A", Name: name, URL: url,
 		Connected: r.Connected, LatencyMs: r.LatencyMs, Report: r.FormatReport(),
+		Verdict: r.Verdict, Checks: r.Checks,
 	}
+	if r.Verdict == VerdictFail {
+		e.Connected = false
+	}
+	return e
 }
 
 // ─── 路径 ────────────────────────────────────────────────────────────────
@@ -58,13 +70,15 @@ func HistoryPath() string { return filepath.Join(ReportDir(), "history.jsonl") }
 // ─── 历史 ────────────────────────────────────────────────────────────────
 
 type HistoryRow struct {
-	Time      string `json:"time"`
-	Profile   string `json:"profile"`
-	Kind      string `json:"kind"`
-	Name      string `json:"name"`
-	URL       string `json:"url"`
-	Connected bool   `json:"connected"`
-	LatencyMs uint64 `json:"latency_ms"`
+	Time       string `json:"time"`
+	Profile    string `json:"profile"`
+	Kind       string `json:"kind"`
+	Name       string `json:"name"`
+	URL        string `json:"url"`
+	Connected  bool   `json:"connected"`
+	LatencyMs  uint64 `json:"latency_ms"`
+	Verdict    string `json:"verdict,omitempty"`
+	Assertions int    `json:"assertions,omitempty"`
 }
 
 // historyMu 串行化进程内的历史追加/读取，保证并发追加不会交错写坏行。
@@ -86,6 +100,7 @@ func AppendHistory(profile string, entries []ReportEntry) error {
 		row := HistoryRow{
 			Time: now, Profile: profile, Kind: e.Kind, Name: e.Name,
 			URL: e.URL, Connected: e.Connected, LatencyMs: e.LatencyMs,
+			Verdict: e.Verdict, Assertions: len(e.Checks),
 		}
 		data, err := json.Marshal(row)
 		if err != nil {
@@ -201,28 +216,53 @@ func esc(s string) string { return html.EscapeString(s) }
 
 func RenderHTML(title string, entries []ReportEntry) string {
 	total := len(entries)
-	pass, fail := 0, 0
+	pass, fail, warn, unverified := 0, 0, 0, 0
 	for _, e := range entries {
-		if e.Connected {
+		switch e.Verdict {
+		case VerdictPass:
 			pass++
-		} else {
+		case VerdictWarn:
+			warn++
+		case VerdictFail:
 			fail++
+		case VerdictUnverified:
+			unverified++
+		default:
+			if e.Connected {
+				pass++
+			} else {
+				fail++
+			}
 		}
 	}
 
 	var rows strings.Builder
 	for _, e := range entries {
-		status := "✅"
+		status := "✅ 通过"
 		cls := "ok"
-		if !e.Connected {
-			status = "❌"
+		switch {
+		case e.Verdict == VerdictWarn:
+			status, cls = "⚠️ 警告", "warn"
+		case e.Verdict == VerdictFail:
+			status, cls = "❌ 失败", "bad"
+		case e.Verdict == VerdictUnverified:
+			status, cls = "○ 未验证", "muted"
+		case e.Verdict == "" && !e.Connected:
+			status = "❌ 失败"
 			cls = "bad"
 		}
-		rows.WriteString(fmt.Sprintf(`<tr><td><span class="badge %s"><span class="badge-dot"></span>%s</span></td><td><b>%s</b></td><td class="url">%s</td><td>%s</td><td class="num">%d ms</td></tr>`+"\n",
-			cls, status, esc(e.Kind), esc(e.Name), esc(e.URL), e.LatencyMs))
+		assertText := "—"
+		if len(e.Checks) > 0 {
+			okN, warnN, failN := ExpectSummary(e.Checks)
+			assertText = fmt.Sprintf("%d 条（通过 %d / 警告 %d / 失败 %d）", len(e.Checks), okN, warnN, failN)
+		} else if e.Verdict == VerdictUnverified {
+			assertText = "未配置期望"
+		}
+		rows.WriteString(fmt.Sprintf(`<tr><td><span class="badge %s"><span class="badge-dot"></span>%s</span></td><td><b>%s</b></td><td class="url">%s</td><td>%s</td><td>%s</td><td class="num">%d ms</td></tr>`+"\n",
+			cls, status, esc(e.Kind), esc(e.Name), esc(e.URL), esc(assertText), e.LatencyMs))
 	}
 	if total == 0 {
-		rows.WriteString(`<tr><td colspan="5" class="muted">本轮没有执行任何测试</td></tr>` + "\n")
+		rows.WriteString(`<tr><td colspan="6" class="muted">本轮没有执行任何测试</td></tr>` + "\n")
 	}
 
 	var details strings.Builder
@@ -231,8 +271,12 @@ func RenderHTML(title string, entries []ReportEntry) string {
 		if !e.Connected {
 			conn = "未连通"
 		}
-		details.WriteString(fmt.Sprintf(`<section class="card"><div class="card-head"><span class="kind">%s</span><h3>%s</h3></div><p class="meta">%s <span class="sep">|</span> 耗时 %d ms <span class="sep">|</span> <span class="url">%s</span></p><pre class="report">%s</pre></section>`+"\n",
-			esc(e.Kind), esc(e.Name), conn, e.LatencyMs, esc(e.URL), esc(e.Report)))
+		vLabel := ""
+		if e.Verdict != "" {
+			vLabel = fmt.Sprintf(` <span class="sep">|</span> 期望判定 %s %s`, VerdictIcon(e.Verdict), esc(VerdictLabel(e.Verdict)))
+		}
+		details.WriteString(fmt.Sprintf(`<section class="card"><div class="card-head"><span class="kind">%s</span><h3>%s</h3></div><p class="meta">%s%s <span class="sep">|</span> 耗时 %d ms <span class="sep">|</span> <span class="url">%s</span></p><pre class="report">%s</pre></section>`+"\n",
+			esc(e.Kind), esc(e.Name), conn, vLabel, e.LatencyMs, esc(e.URL), esc(e.Report)))
 	}
 
 	version := esc("v" + currentVersion)
@@ -251,7 +295,7 @@ h2{font-size:16px;font-weight:700;margin:28px 0 12px;padding-bottom:8px;border-b
 .kpi{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:16px 18px;box-shadow:0 1px 3px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.04)}
 .kpi b{display:block;font-size:28px;font-weight:700;letter-spacing:-.5px;line-height:1.2;margin-bottom:2px}
 .kpi span{color:var(--t3);font-size:12px;font-weight:500;text-transform:uppercase;letter-spacing:.4px}
-.kpi.k-ok b{color:var(--ok)}.kpi.k-fail b{color:var(--fail)}.kpi.k-total b{color:var(--pri)}
+.kpi.k-ok b{color:var(--ok)}.kpi.k-fail b{color:var(--fail)}.kpi.k-total b{color:var(--pri)}.kpi.k-warn b{color:#d97706}.kpi.k-unverified b{color:var(--t3)}
 .tbl-wrap{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);overflow:hidden;box-shadow:0 1px 3px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.04);margin-bottom:24px;overflow-x:auto}
 table{width:100%%;border-collapse:collapse}
 th,td{padding:10px 14px;text-align:left;border-bottom:1px solid var(--bl);vertical-align:middle}
@@ -267,6 +311,7 @@ td{font-size:13px}
 .badge.muted{background:var(--muted-soft);color:var(--t3);border:1px solid var(--muted-line)}
 .badge-dot{width:6px;height:6px;border-radius:50%%;flex-shrink:0}
 .badge.ok .badge-dot{background:var(--ok)}.badge.bad .badge-dot{background:var(--fail)}.badge.muted .badge-dot{background:var(--t3)}
+.badge.warn{background:#fffbeb;color:#b45309;border:1px solid #fde68a}.badge.warn .badge-dot{background:#f59e0b}
 .card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:18px 20px;margin-bottom:14px;box-shadow:0 1px 3px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.04)}
 .card-head{display:flex;align-items:center;gap:10px;margin-bottom:4px;flex-wrap:wrap}
 .card-head h3{font-size:15px;font-weight:700}
@@ -283,10 +328,12 @@ footer{color:var(--t3);font-size:12px;margin-top:28px;padding-top:16px;border-to
 <div class="sub">生成时间 %s ｜ A2AMCP 测试工具 %s</div>
 <div class="cards">
 <div class="kpi k-total"><b>%d</b><span>测试项</span></div>
-<div class="kpi k-ok"><b>%d</b><span>成功</span></div>
+<div class="kpi k-ok"><b>%d</b><span>通过</span></div>
+<div class="kpi k-warn"><b>%d</b><span>警告</span></div>
 <div class="kpi k-fail"><b>%d</b><span>失败</span></div>
+<div class="kpi k-unverified"><b>%d</b><span>未验证</span></div>
 </div>
-<div class="tbl-wrap"><table><thead><tr><th>类型</th><th>名称</th><th>地址</th><th>状态</th><th style="text-align:right">耗时</th></tr></thead><tbody>
+<div class="tbl-wrap"><table><thead><tr><th>类型</th><th>名称</th><th>地址</th><th>状态</th><th>断言</th><th style="text-align:right">耗时</th></tr></thead><tbody>
 %s</tbody></table></div>
 <h2>明细</h2>
 %s
@@ -296,7 +343,7 @@ footer{color:var(--t3);font-size:12px;margin-top:28px;padding-top:16px;border-to
 		esc(title),
 		esc(time.Now().Format("2006-01-02 15:04:05")),
 		version,
-		total, pass, fail,
+		total, pass, warn, fail, unverified,
 		rows.String(), details.String(), version, esc(time.Now().Format("2006-01-02 15:04:05")),
 	)
 }

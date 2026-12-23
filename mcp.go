@@ -53,6 +53,8 @@ type MCPResult struct {
 	PageCount          int            `json:"page_count"`
 	LatencyMs          uint64         `json:"latency_ms"`
 	Log                []string       `json:"log"`
+	Verdict            string         `json:"verdict,omitempty"`
+	Checks             []ExpectCheck  `json:"checks,omitempty"`
 }
 
 func truncate(s string, max int) string {
@@ -849,6 +851,9 @@ func (r *MCPResult) FormatReport() string {
 		b.WriteString("\n结论: ✅ 连接成功\n")
 	} else {
 		b.WriteString("\n结论: ❌ 连接失败\n")
+	}
+	if r.Verdict != "" {
+		b.WriteString(FormatVerdictSection(r.Verdict, r.Checks))
 	}
 
 	if len(r.Log) > 0 {

@@ -33,26 +33,28 @@ type SkillInfo struct {
 }
 
 type A2AResult struct {
-	Connected          bool        `json:"connected"`
-	CardURL            string      `json:"card_url"`
-	AgentName          string      `json:"agent_name"`
-	AgentDescription   string      `json:"agent_description"`
-	AgentVersion       string      `json:"agent_version"`
-	AgentURL           string      `json:"agent_url"`
-	ProtocolVersion    string      `json:"protocol_version"`
-	PreferredTransport string      `json:"preferred_transport"`
-	Capabilities       string      `json:"capabilities"`
-	SecuritySchemes    []string    `json:"security_schemes"`
-	Skills             []SkillInfo `json:"skills"`
-	MessageSent        bool        `json:"message_sent"`
-	MessageResponse    string      `json:"message_response"`
-	StreamingSupported bool        `json:"streaming_supported"`
-	StreamingTest      string      `json:"streaming_test"`
-	StreamStates       []string    `json:"stream_states"`
-	TaskID             string      `json:"task_id"`
-	TaskState          string      `json:"task_state"`
-	LatencyMs          uint64      `json:"latency_ms"`
-	Log                []string    `json:"log"`
+	Connected          bool          `json:"connected"`
+	CardURL            string        `json:"card_url"`
+	AgentName          string        `json:"agent_name"`
+	AgentDescription   string        `json:"agent_description"`
+	AgentVersion       string        `json:"agent_version"`
+	AgentURL           string        `json:"agent_url"`
+	ProtocolVersion    string        `json:"protocol_version"`
+	PreferredTransport string        `json:"preferred_transport"`
+	Capabilities       string        `json:"capabilities"`
+	SecuritySchemes    []string      `json:"security_schemes"`
+	Skills             []SkillInfo   `json:"skills"`
+	MessageSent        bool          `json:"message_sent"`
+	MessageResponse    string        `json:"message_response"`
+	StreamingSupported bool          `json:"streaming_supported"`
+	StreamingTest      string        `json:"streaming_test"`
+	StreamStates       []string      `json:"stream_states"`
+	TaskID             string        `json:"task_id"`
+	TaskState          string        `json:"task_state"`
+	LatencyMs          uint64        `json:"latency_ms"`
+	Log                []string      `json:"log"`
+	Verdict            string        `json:"verdict,omitempty"`
+	Checks             []ExpectCheck `json:"checks,omitempty"`
 }
 
 // ─── 同源判定 / 凭据保护 ────────────────────────────────────────────────
@@ -634,6 +636,9 @@ func (r *A2AResult) FormatReport() string {
 		b.WriteString("\n结论: ✅ 卡片获取成功\n")
 	} else {
 		b.WriteString("\n结论: ❌ 卡片获取失败\n")
+	}
+	if r.Verdict != "" {
+		b.WriteString(FormatVerdictSection(r.Verdict, r.Checks))
 	}
 
 	if len(r.Log) > 0 {

@@ -352,9 +352,14 @@ func runCLIHistory(args []string) int {
 	}
 	fmt.Printf("%-19s  %-8s  %-6s  %-4s  %-8s  %s\n", "时间", "环境", "类型", "结果", "耗时", "名称 / URL")
 	for _, r := range rows {
-		result := "❌"
-		if r.Connected {
-			result = "✅"
+		result := "❌ 失败"
+		if r.Verdict != "" {
+			result = VerdictIcon(r.Verdict) + " " + VerdictLabel(r.Verdict)
+			if r.Assertions > 0 {
+				result += fmt.Sprintf("(%d条)", r.Assertions)
+			}
+		} else if r.Connected {
+			result = "✅ 成功"
 		}
 		fmt.Printf("%-19s  %-8s  %-6s  %-4s  %-8s  %s — %s\n", r.Time, orDash(r.Profile), r.Kind, result, fmt.Sprintf("%d ms", r.LatencyMs), r.Name, r.URL)
 	}

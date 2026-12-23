@@ -145,18 +145,20 @@ func MaskSecret(v string) string {
 // ─── Config ─────────────────────────────────────────────────────────────
 
 type McpServerConfig struct {
-	ID              string     `json:"id"`
-	Name            string     `json:"name"`
-	URL             string     `json:"url"`
-	Auth            AuthConfig `json:"auth"`
-	ProtocolVersion string     `json:"protocol_version"`
+	ID              string        `json:"id"`
+	Name            string        `json:"name"`
+	URL             string        `json:"url"`
+	Auth            AuthConfig    `json:"auth"`
+	ProtocolVersion string        `json:"protocol_version"`
+	Expect          *ExpectConfig `json:"expect,omitempty"`
 }
 
 type A2AAgentConfig struct {
-	ID   string     `json:"id"`
-	Name string     `json:"name"`
-	URL  string     `json:"url"`
-	Auth AuthConfig `json:"auth"`
+	ID     string        `json:"id"`
+	Name   string        `json:"name"`
+	URL    string        `json:"url"`
+	Auth   AuthConfig    `json:"auth"`
+	Expect *ExpectConfig `json:"expect,omitempty"`
 }
 
 type OpenAIConfig struct {

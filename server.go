@@ -818,10 +818,12 @@ func runAllEntries() []ReportEntry {
 	var entries []ReportEntry
 	for _, s := range cfg.MCPServers {
 		r := TestMCP(s.URL, s.Auth.BearerHeader(), s.ProtocolVersion, cfg.ProtocolVersions)
+		ApplyMCPExpectations(&r, s.Expect)
 		entries = append(entries, MCPReportEntry(s.Name, s.URL, &r))
 	}
 	for _, a := range cfg.A2AAgents {
 		r := TestA2A(a.URL, a.Auth.BearerHeader())
+		ApplyA2AExpectations(&r, a.Expect)
 		entries = append(entries, A2AReportEntry(a.Name, a.URL, &r))
 	}
 	AppendHistory(cfg.Profile, entries)

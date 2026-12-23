@@ -170,6 +170,7 @@ func (a *App) TestMCP(idx int) string {
 	a.mu.Unlock()
 
 	r := TestMCP(target.URL, target.Auth.BearerHeader(), target.ProtocolVersion, versions)
+	ApplyMCPExpectations(&r, target.Expect)
 
 	a.mu.Lock()
 	a.results[target.ID] = r.FormatReport()
@@ -205,6 +206,7 @@ func (a *App) TestA2A(idx int) string {
 	a.running = fmt.Sprintf("A2A %s", ag.Name)
 	a.mu.Unlock()
 	r := TestA2A(ag.URL, ag.Auth.BearerHeader())
+	ApplyA2AExpectations(&r, ag.Expect)
 
 	a.mu.Lock()
 	a.results[ag.ID] = r.FormatReport()
@@ -900,6 +902,10 @@ func (a *App) AddMCPServer(s McpServerConfig) string {
 	if err := ValidateURL(s.URL); err != nil {
 		return err.Error()
 	}
+	if err := ValidateExpectConfig(s.Expect); err != nil {
+		return err.Error()
+	}
+	s.Expect = NormalizeExpectConfig(s.Expect)
 	if s.ID == "" {
 		s.ID = NewID("mcp")
 	}
@@ -924,6 +930,10 @@ func (a *App) AddA2AAgent(ag A2AAgentConfig) string {
 	if err := ValidateURL(ag.URL); err != nil {
 		return err.Error()
 	}
+	if err := ValidateExpectConfig(ag.Expect); err != nil {
+		return err.Error()
+	}
+	ag.Expect = NormalizeExpectConfig(ag.Expect)
 	if ag.ID == "" {
 		ag.ID = NewID("a2a")
 	}
@@ -967,6 +977,61 @@ func (a *App) DeleteMCPServer(idx int) string {
 	if a.oauthPending && a.oauthTargetID == deletedID {
 		a.cancelOAuthLocked("授权已取消：目标已被删除")
 	}
+	return ""
+}
+
+// SetMCPExpectation 保存指定 MCP Server 的期望配置；传入空配置等价于清除期望。
+// 修改后清除该目标旧结果，避免旧判定被误当作按新期望得到的结果。
+func (a *App) SetMCPExpectation(idx int, exp *ExpectConfig) string {
+	if err := ValidateExpectConfig(exp); err != nil {
+		return err.Error()
+	}
+	norm := NormalizeExpectConfig(exp)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.configErr != "" {
+		return "配置加载失败，为避免覆盖原文件，请先修复或备份配置后重启"
+	}
+	if idx < 0 || idx >= len(a.config.MCPServers) {
+		return "目标不存在"
+	}
+	old := a.config.MCPServers
+	next := append([]McpServerConfig(nil), old...)
+	next[idx].Expect = norm
+	a.config.MCPServers = next
+	if err := a.config.Save(); err != nil {
+		a.config.MCPServers = old
+		return err.Error()
+	}
+	delete(a.results, next[idx].ID)
+	delete(a.entries, next[idx].ID)
+	return ""
+}
+
+// SetA2AExpectation 保存指定 A2A Agent 的期望配置；传入空配置等价于清除期望。
+func (a *App) SetA2AExpectation(idx int, exp *ExpectConfig) string {
+	if err := ValidateExpectConfig(exp); err != nil {
+		return err.Error()
+	}
+	norm := NormalizeExpectConfig(exp)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.configErr != "" {
+		return "配置加载失败，为避免覆盖原文件，请先修复或备份配置后重启"
+	}
+	if idx < 0 || idx >= len(a.config.A2AAgents) {
+		return "目标不存在"
+	}
+	old := a.config.A2AAgents
+	next := append([]A2AAgentConfig(nil), old...)
+	next[idx].Expect = norm
+	a.config.A2AAgents = next
+	if err := a.config.Save(); err != nil {
+		a.config.A2AAgents = old
+		return err.Error()
+	}
+	delete(a.results, next[idx].ID)
+	delete(a.entries, next[idx].ID)
 	return ""
 }
 
@@ -1018,6 +1083,16 @@ func (a *App) GetResult(id string) string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.results[id]
+}
+
+// GetVerdict 返回指定目标最近一次结果的期望判定（pass/warn/fail/unverified），未测为空串。
+func (a *App) GetVerdict(id string) string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if e, ok := a.entries[id]; ok {
+		return e.Verdict
+	}
+	return ""
 }
 
 func (a *App) GetRunning() string {

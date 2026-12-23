@@ -19,7 +19,7 @@ import (
 const (
 	githubRepo     = "xiaoping2815/A2AMCPtester"
 	githubAPI      = "https://api.github.com/repos/" + githubRepo + "/releases/latest"
-	currentVersion = "0.16.0"
+	currentVersion = "0.17.0"
 
 	maxUpdateBytes   = 200 << 20 // 200 MiB，防止错误响应/恶意响应写爆磁盘
 	maxReleaseBytes  = 2 << 20   // GitHub Release API 响应上限

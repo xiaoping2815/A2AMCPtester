@@ -13,6 +13,7 @@
 | MCP 测试 | `initialize` 握手、版本协商与回退、capabilities 判断、tools/resources/prompts 分页拉全、`tools/call` 试调用 |
 | **MCP OAuth** | **完整授权链路：401 探测 → RFC 9728 资源元数据 → RFC 8414 授权服务器元数据 → RFC 7591 动态注册(DCR) → RFC 7636 PKCE(S256) → 授权码换 token → 自动刷新** |
 | A2A 测试 | Agent Card 发现、`message/send`、`message/stream`（含状态序列）；任务管理 `tasks/get`、`tasks/cancel`、`tasks/list`（CLI） |
+| **期望校验（断言）** | **通过/警告/失败/未验证四态；MCP 校验协议版本、必需/禁止工具、工具数量、资源、提示模板（纯协议拉取，不调用大模型）；A2A 校验技能、流式、消息、响应文本、耗时，模型生成/验证链路走 OpenAI → A2A；耗时超标只给警告，失败项写入报告/历史并展示原因** |
 | **大模型 → A2A 对话** | **在 OpenAI 页选择模型配置和 A2A Agent，以 SSE 流式调用 OpenAI 兼容 `/chat/completions` 实时显示回答，再自动以 A2A `message/send` 转发给 Agent；支持取消生成、异步 Task 轮询、本地持久化多会话、包含 A2A 回复的双向多轮上下文** |
 | **连接器校验** | **支持 WorkBuddy / TeleAgent(TA) 两套规范**，上传 Connector zip 离线校验：包结构、元信息、MCP/CLI 配置、凭证表单、Skill 文档、安全扫描、版本兼容性 |
 | 凭据 | Bearer（支持 `env:变量名` 引用）、OAuth 授权（凭据持久化到配置） |
@@ -177,7 +178,7 @@ GUI 顶部「检查更新」会查 GitHub 最新 Release：
 {
   "schema_version": 2,
   "profile": "stable",
-  "tool_version": "0.16.0",
+  "tool_version": "0.17.0",
   "protocol_versions": ["2026-07-28", "2025-11-25"],
   "mcp_servers": [
     {
@@ -185,7 +186,14 @@ GUI 顶部「检查更新」会查 GitHub 最新 Release：
       "name": "demo-mcp",
       "url": "http://127.0.0.1:8000/mcp",
       "auth": { "type": "bearer", "token": "env:MCP_TOKEN" },
-      "protocol_version": "auto"
+      "protocol_version": "auto",
+      "expect": {
+        "protocol_version": "2025-11-25",
+        "required_tools": ["echo"],
+        "forbidden_tools": ["rm"],
+        "min_tools": 1,
+        "max_latency_ms": 3000
+      }
     }
   ],
   "a2a_agents": [
@@ -193,7 +201,14 @@ GUI 顶部「检查更新」会查 GitHub 最新 Release：
       "id": "a2a-1",
       "name": "demo-agent",
       "url": "http://127.0.0.1:8001",
-      "auth": { "type": "none" }
+      "auth": { "type": "none" },
+      "expect": {
+        "required_skills": ["echo"],
+        "require_streaming": true,
+        "require_message": true,
+        "response_contains": "收到",
+        "max_latency_ms": 5000
+      }
     }
   ],
   "openai_configs": [
@@ -212,6 +227,24 @@ GUI 顶部「检查更新」会查 GitHub 最新 Release：
 ```
 
 凭据不要写明文：`"token": "env:MCP_TOKEN"` 或 `"api_key": "file:C:/secrets/key.txt"`，运行时解析。
+
+### 期望校验（断言）
+
+在 MCP / A2A 页每个目标的「期望」按钮中配置，或直接写入配置文件的 `expect`。保存后旧结果会被清除，需重新点击「测试」得到按新期望计算的判定。
+
+| 目标 | 可校验字段（`expect`） | 说明 |
+|---|---|---|
+| MCP | `protocol_version`、`required_tools`、`forbidden_tools`、`min_tools`、`required_resources`、`required_prompts`、`max_latency_ms` | 仅使用 MCP 协议本身（initialize、tools/resources/prompts list），**不接入大模型**；资源和提示模板可按 URI/名称或模板名匹配 |
+| A2A | `protocol_version`、`required_skills`、`require_streaming`、`require_message`、`response_contains`、`max_latency_ms` | 校验 Agent Card 技能、message/send、message/stream 状态到达 completed、响应文本包含；A2A 的大模型生成/验证链路使用 OpenAI 页的「大模型 → A2A 对话」 |
+
+判定口径：
+
+- **通过（pass）**：连通且配置的断言全部满足
+- **警告（warn）**：连通、无失败项，但有 `max_latency_ms` 超标，或流式调用成功却未以 `completed` 收尾（只警告，不误判失败）
+- **失败（fail）**：未连通，或任一断言不满足（报告会列出具体缺失工具、禁止工具出现、响应不包含等实际值）
+- **未验证（unverified）**：连通但未配置任何期望；不再把“只看连通”静默算作满足业务期望
+
+MCP 与 A2A 的首次探测结果仍要求连通；配置了期望且失败时，批量 `all/report`、报告/JUnit、测试历史都会记为失败。历史行新增 `verdict` 与 `assertions` 数量。
 
 ### 大模型 → A2A 对话
 
@@ -276,6 +309,7 @@ GUI 顶部「检查更新」会查 GitHub 最新 Release：
 | `server.go` | 内置 MCP Server（net/http / 鉴权 / 限流 / 端口回退） |
 | `report.go` | HTML 报告渲染 / history |
 | `report_export.go` | **CSV / JUnit XML / JSON 报告导出与 `--cli report --format` 参数处理** |
+| `expectation.go` | **期望配置、四态判定引擎、MCP/A2A 断言执行与断言报告** |
 | `cli.go` | CLI 模式 |
 | `cli_extra.go` | **CLI 扩展：mcp/a2a 可选 Token、tool、task/tasks、history、openai --stream** |
 | `zz_regression_test.go` / `oauth_test.go` / `connector_test.go` / `connector_ta_test.go` / `*_fix_test.go` / `openai_test.go` | 回归测试（配置、服务、OAuth 全链路、两套 Connector 规范、MCP/A2A 协议、安全与更新、OpenAI→A2A 对话） |
