@@ -12,7 +12,7 @@
 |---|---|
 | MCP 测试 | `initialize` 握手、版本协商与回退、capabilities 判断、tools/resources/prompts 分页拉全、`tools/call` 试调用 |
 | **MCP OAuth** | **完整授权链路：401 探测 → RFC 9728 资源元数据 → RFC 8414 授权服务器元数据 → RFC 7591 动态注册(DCR) → RFC 7636 PKCE(S256) → 授权码换 token → 自动刷新** |
-| A2A 测试 | Agent Card 发现、`message/send`、`message/stream`（含状态序列） |
+| A2A 测试 | Agent Card 发现、`message/send`、`message/stream`（含状态序列）；任务管理 `tasks/get`、`tasks/cancel`、`tasks/list`（CLI） |
 | **大模型 → A2A 对话** | **在 OpenAI 页选择模型配置和 A2A Agent，以 SSE 流式调用 OpenAI 兼容 `/chat/completions` 实时显示回答，再自动以 A2A `message/send` 转发给 Agent；支持取消生成、异步 Task 轮询、本地持久化多会话、包含 A2A 回复的双向多轮上下文** |
 | **连接器校验** | **支持 WorkBuddy / TeleAgent(TA) 两套规范**，上传 Connector zip 离线校验：包结构、元信息、MCP/CLI 配置、凭证表单、Skill 文档、安全扫描、版本兼容性 |
 | 凭据 | Bearer（支持 `env:变量名` 引用）、OAuth 授权（凭据持久化到配置） |
@@ -177,7 +177,7 @@ GUI 顶部「检查更新」会查 GitHub 最新 Release：
 {
   "schema_version": 2,
   "profile": "stable",
-  "tool_version": "0.14.0",
+  "tool_version": "0.15.0",
   "protocol_versions": ["2026-07-28", "2025-11-25"],
   "mcp_servers": [
     {
@@ -231,9 +231,13 @@ GUI 顶部「检查更新」会查 GitHub 最新 Release：
 
 | 命令 | 作用 |
 |---|---|
-| `--cli mcp <url>` | 测试单个 MCP Server |
-| `--cli a2a <url>` | 测试单个 A2A Agent |
-| `--cli openai <base_url> <model> <api_key>` | 调用 OpenAI 兼容 `/chat/completions` 做连通性验证 |
+| `--cli mcp <url> [--token T] [--version V]` | 测试单个 MCP Server（可选 Bearer Token、指定协议版本） |
+| `--cli a2a <url> [--token T]` | 测试单个 A2A Agent（可选 Bearer Token） |
+| `--cli tool <mcp_url> <tool> [--args JSON] [--token T]` | 调用 MCP 工具（先初始化握手，支持 JSON 参数） |
+| `--cli task <a2a_url> <task_id> [--token T] [--cancel] [--json]` | 查询 A2A 任务状态/回复；加 `--cancel` 请求取消任务 |
+| `--cli tasks <a2a_url> [--token T] [--context ID] [--page-size N] [--page-token P] [--json]` | 列出 A2A 任务，可按 context 过滤与分页 |
+| `--cli history [--limit N] [--json]` | 查看测试历史（默认最近 20 条，支持 JSON 输出） |
+| `--cli openai <base_url> <model> <api_key> [--stream] [--prompt TEXT]` | 调用 OpenAI 兼容 `/chat/completions` 做连通性验证；`--stream` 实时打印 SSE 正文 |
 | `--cli chat <base_url> <model> <api_key> <a2a_url> <prompt>` | 大模型生成回答并转发给 A2A Agent，打印两段回复与耗时/token |
 | `--cli oauth <url>` | 执行 OAuth 授权（发现→DCR→PKCE→换 token），可加 `--save` 写入配置 |
 | `--cli connector <zip>` | 校验 Connector 交付包，`--spec workbuddy\|ta` 指定规范（默认 workbuddy） |
@@ -267,11 +271,13 @@ GUI 顶部「检查更新」会查 GitHub 最新 Release：
 | `connector_workbuddy.go` | WorkBuddy 规范规则定义（`_zh`、server_auth、4.x 版本表） |
 | `connector_ta.go` | TeleAgent 规范规则定义（`_cn`、无 server_auth、skill-only、私有字段管控） |
 | `a2a.go` | A2A 卡片 / message/send / stream 状态序列 / 报告 |
+| `a2a_tasks.go` | **A2A 任务管理：tasks/get、tasks/cancel、tasks/list 与文本报告** |
 | `openai.go` | **OpenAI 兼容 `/chat/completions` 调用、大模型 → A2A 转发、异步 Task 轮询与结构化结果** |
 | `conversation.go` | **对话会话持久化（reports/conversations/）、多会话列表/读取/重命名/删除、双向多轮上下文还原** |
 | `server.go` | 内置 MCP Server（net/http / 鉴权 / 限流 / 端口回退） |
 | `report.go` | HTML 报告渲染 / history |
 | `cli.go` | CLI 模式 |
+| `cli_extra.go` | **CLI 扩展：mcp/a2a 可选 Token、tool、task/tasks、history、openai --stream** |
 | `zz_regression_test.go` / `oauth_test.go` / `connector_test.go` / `connector_ta_test.go` / `*_fix_test.go` / `openai_test.go` | 回归测试（配置、服务、OAuth 全链路、两套 Connector 规范、MCP/A2A 协议、安全与更新、OpenAI→A2A 对话） |
 | `frontend/dist/index.html` | 四页 UI（React + Ant Design） |
 

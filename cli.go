@@ -18,35 +18,24 @@ func runCLI(args []string) {
 
 	switch args[0] {
 	case "mcp":
-		if len(args) < 2 {
-			printUsage()
-			os.Exit(2)
-		}
-		cfg, _ := LoadConfig()
-		r := TestMCP(args[1], "", "auto", cfg.ProtocolVersions)
-		fmt.Print(r.FormatReport())
-		if r.Connected {
-			os.Exit(0)
-		}
-		os.Exit(1)
+		os.Exit(runCLIMCP(args[1:]))
 	case "a2a":
-		if len(args) < 2 {
-			printUsage()
-			os.Exit(2)
-		}
-		r := TestA2A(args[1], "")
-		fmt.Print(r.FormatReport())
-		if r.Connected {
-			os.Exit(0)
-		}
-		os.Exit(1)
+		os.Exit(runCLIA2A(args[1:]))
+	case "task":
+		os.Exit(runCLITask(args[1:]))
+	case "tasks":
+		os.Exit(runCLITasks(args[1:]))
+	case "tool":
+		os.Exit(runCLITool(args[1:]))
+	case "history":
+		os.Exit(runCLIHistory(args[1:]))
 	case "openai":
 		// --cli openai <base_url> <model> <api_key>，api_key 支持 env:/file: 引用
 		if len(args) < 4 || strings.TrimSpace(args[1]) == "" || strings.TrimSpace(args[2]) == "" {
 			fmt.Fprintln(os.Stderr, "用法: --cli openai <base_url> <model> <api_key>")
 			os.Exit(2)
 		}
-		os.Exit(runCLIOpenAI(args[1], args[2], args[3]))
+		os.Exit(runCLIOpenAIFlags(args[1], args[2], args[3], args[4:]))
 	case "chat":
 		// --cli chat <base_url> <model> <api_key> <a2a_url> <prompt>
 		if len(args) < 6 || strings.TrimSpace(args[4]) == "" || strings.TrimSpace(strings.Join(args[5:], " ")) == "" {
@@ -365,9 +354,15 @@ func hostOf(rawURL string) string {
 func printUsage() {
 	fmt.Printf(`A2A/MCP 协议测试工具 v%s
 CLI:
-  --cli mcp     <url>            测试单个 MCP Server
-  --cli a2a     <url>            测试单个 A2A Agent
-  --cli openai  <base_url> <model> <api_key>  调用 OpenAI 兼容 /chat/completions
+  --cli mcp     <url> [--token T] [--version V]  测试单个 MCP Server
+  --cli a2a     <url> [--token T]               测试单个 A2A Agent
+  --cli tool    <mcp_url> <tool> [--args JSON] [--token T]  调用 MCP 工具
+  --cli task    <a2a_url> <task_id> [--token T] [--cancel] [--json]  查询/取消 A2A 任务
+  --cli tasks   <a2a_url> [--token T] [--context ID] [--page-size N] [--page-token P] [--json]
+                                 列出 A2A 任务
+  --cli history [--limit N] [--json]  查看测试历史（默认最近20条）
+  --cli openai  <base_url> <model> <api_key> [--stream] [--prompt TEXT]
+                                 调用 OpenAI 兼容 /chat/completions
   --cli chat    <base_url> <model> <api_key> <a2a_url> <prompt>
                                  大模型生成回答并转发给 A2A Agent
                                  （api_key 支持 env:变量名 / file:路径 / 明文）
