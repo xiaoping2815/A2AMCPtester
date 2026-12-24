@@ -9,3 +9,4 @@ frontend/wailsjs
 config.json
 reports/
 /dist/
+.secrets/
