@@ -178,7 +178,7 @@ GUI 顶部「检查更新」会查 GitHub 最新 Release：
 {
   "schema_version": 2,
   "profile": "stable",
-  "tool_version": "0.18.0",
+  "tool_version": "0.18.1",
   "protocol_versions": ["2026-07-28", "2025-11-25"],
   "mcp_servers": [
     {
@@ -244,7 +244,7 @@ GUI 顶部「检查更新」会查 GitHub 最新 Release：
 - **失败（fail）**：未连通，或任一断言不满足（报告会列出具体缺失工具、禁止工具出现、响应不包含等实际值）
 - **未验证（unverified）**：连通但未配置任何期望；不再把“只看连通”静默算作满足业务期望
 
-MCP 与 A2A 的首次探测结果仍要求连通；配置了期望且失败时，批量 `all/report`、报告/JUnit、测试历史都会记为失败。历史行新增 `verdict` 与 `assertions` 数量。
+MCP 与 A2A 的首次探测结果仍要求连通；配置了期望且失败时，批量 `all/report`、报告/JUnit、测试历史都会记为失败。历史行新增 `verdict` 与 `assertions` 数量。**未配置期望的“未验证”不再算作通过**：批量 `all/report` 会单独统计未验证项并返回非 0，JUnit 记为 skipped，JSON 报告单独给出 `unverified` 数量。
 
 ### 大模型 → A2A 对话
 

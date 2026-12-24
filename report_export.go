@@ -54,6 +54,7 @@ type junitTestSuites struct {
 	Name     string           `xml:"name,attr"`
 	Tests    int              `xml:"tests,attr"`
 	Failures int              `xml:"failures,attr"`
+	Skipped  int              `xml:"skipped,attr,omitempty"`
 	Time     string           `xml:"time,attr"`
 	Suites   []junitTestSuite `xml:"testsuite"`
 }
@@ -62,6 +63,7 @@ type junitTestSuite struct {
 	Name      string          `xml:"name,attr"`
 	Tests     int             `xml:"tests,attr"`
 	Failures  int             `xml:"failures,attr"`
+	Skipped   int             `xml:"skipped,attr,omitempty"`
 	Time      string          `xml:"time,attr"`
 	Timestamp string          `xml:"timestamp,attr"`
 	Cases     []junitTestCase `xml:"testcase"`
@@ -72,6 +74,7 @@ type junitTestCase struct {
 	Name      string        `xml:"name,attr"`
 	Time      string        `xml:"time,attr"`
 	Failure   *junitFailure `xml:"failure,omitempty"`
+	Skipped   *struct{}     `xml:"skipped,omitempty"`
 }
 
 type junitFailure struct {
@@ -87,7 +90,7 @@ func WriteJUnitReport(path, title string, entries []ReportEntry) error {
 	}
 	order := []string{}
 	groups := map[string][]ReportEntry{}
-	total, failures := 0, 0
+	total, failures, skipped := 0, 0, 0
 	var totalMs uint64
 	for _, e := range entries {
 		kind := strings.TrimSpace(e.Kind)
@@ -100,11 +103,14 @@ func WriteJUnitReport(path, title string, entries []ReportEntry) error {
 		groups[kind] = append(groups[kind], e)
 		total++
 		totalMs += e.LatencyMs
-		if !e.Connected {
+		switch EntryVerdict(e) {
+		case VerdictFail:
 			failures++
+		case VerdictUnverified:
+			skipped++
 		}
 	}
-	root := junitTestSuites{Name: title, Tests: total, Failures: failures, Time: junitSeconds(totalMs)}
+	root := junitTestSuites{Name: title, Tests: total, Failures: failures, Skipped: skipped, Time: junitSeconds(totalMs)}
 	now := time.Now().Format(time.RFC3339)
 	for _, kind := range order {
 		list := groups[kind]
@@ -117,9 +123,13 @@ func WriteJUnitReport(path, title string, entries []ReportEntry) error {
 				name = fmt.Sprintf("%s #%d", kind, i+1)
 			}
 			tc := junitTestCase{ClassName: kind, Name: name + " (" + e.URL + ")", Time: junitSeconds(e.LatencyMs)}
-			if !e.Connected {
+			switch EntryVerdict(e) {
+			case VerdictFail:
 				suite.Failures++
-				tc.Failure = &junitFailure{Message: firstNonEmptyLine(e.Report, "连接/测试失败"), Type: "failure", Body: e.Report}
+				tc.Failure = &junitFailure{Message: junitFailureMessage(e), Type: "failure", Body: e.Report}
+			case VerdictUnverified:
+				suite.Skipped++
+				tc.Skipped = &struct{}{}
 			}
 			suite.Cases = append(suite.Cases, tc)
 		}
@@ -151,15 +161,30 @@ func firstNonEmptyLine(text, fallback string) string {
 	return fallback
 }
 
+// junitFailureMessage 优先使用失败断言的具体原因，避免把报告首行“连接成功”误当失败信息。
+func junitFailureMessage(e ReportEntry) string {
+	for _, c := range e.Checks {
+		if c.Level == CheckFail {
+			return c.Message
+		}
+	}
+	return firstNonEmptyLine(e.Report, "连接/测试失败")
+}
+
 // WriteJSONReport 导出结构化 JSON 报告（含汇总与完整条目）。
 func WriteJSONReport(path, title string, entries []ReportEntry) error {
 	if strings.TrimSpace(title) == "" {
 		title = "A2AMCP 批量测试报告"
 	}
-	passed := 0
+	passed, warnings, unverified := 0, 0, 0
 	for _, e := range entries {
-		if e.Connected {
+		switch EntryVerdict(e) {
+		case VerdictPass:
 			passed++
+		case VerdictWarn:
+			warnings++
+		case VerdictUnverified:
+			unverified++
 		}
 	}
 	payload := struct {
@@ -167,9 +192,11 @@ func WriteJSONReport(path, title string, entries []ReportEntry) error {
 		GeneratedAt string        `json:"generated_at"`
 		Total       int           `json:"total"`
 		Passed      int           `json:"passed"`
+		Warnings    int           `json:"warnings"`
 		Failed      int           `json:"failed"`
+		Unverified  int           `json:"unverified"`
 		Entries     []ReportEntry `json:"entries"`
-	}{Title: title, GeneratedAt: time.Now().Format(time.RFC3339), Total: len(entries), Passed: passed, Failed: len(entries) - passed, Entries: entries}
+	}{Title: title, GeneratedAt: time.Now().Format(time.RFC3339), Total: len(entries), Passed: passed, Warnings: warnings, Failed: len(entries) - passed - warnings - unverified, Unverified: unverified, Entries: entries}
 	if payload.Entries == nil {
 		payload.Entries = []ReportEntry{}
 	}
@@ -263,17 +290,22 @@ func runCLIBatchExtra(mode string, args []string) int {
 		fmt.Fprintln(os.Stderr, "报告写入失败:", err)
 		return 1
 	}
-	pass, fail := 0, 0
+	pass, warn, fail, unverified := 0, 0, 0, 0
 	for _, e := range entries {
-		if e.Connected {
+		switch EntryVerdict(e) {
+		case VerdictPass:
 			pass++
-		} else {
+		case VerdictWarn:
+			warn++
+		case VerdictUnverified:
+			unverified++
+		default:
 			fail++
 			fmt.Fprintf(os.Stderr, "❌ %s %s (%s) 未通过\n", e.Kind, e.Name, e.URL)
 		}
 	}
-	fmt.Printf("批量完成: %d 项（成功 %d / 失败 %d），报告(%s): %s\n", len(entries), pass, fail, format, outPath)
-	if fail > 0 {
+	fmt.Printf("批量完成: %d 项（通过 %d / 警告 %d / 失败 %d / 未验证 %d），报告(%s): %s\n", len(entries), pass, warn, fail, unverified, format, outPath)
+	if fail > 0 || unverified > 0 {
 		return 1
 	}
 	return 0

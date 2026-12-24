@@ -21,7 +21,7 @@ func TestConfigJSONFieldNames(t *testing.T) {
 	cfg, _ := LoadConfig()
 	cfg.MCPServers = append(cfg.MCPServers, McpServerConfig{
 		ID: "mcp-test", Name: "demo", URL: "http://127.0.0.1:8000/mcp",
-		Auth: AuthConfig{Type: "bearer", Token: "env:T"},
+		Auth:            AuthConfig{Type: "bearer", Token: "env:T"},
 		ProtocolVersion: "auto",
 	})
 	if err := cfg.Save(); err != nil {

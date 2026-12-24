@@ -46,9 +46,15 @@ type App struct {
 	// 最近一次 Connector 包校验结果
 	lastConnector *ConnectorReport
 
-	// 大模型 → A2A 流式对话：requestID → context.CancelFunc
+	// 大模型 → A2A 流式对话：requestID → 取消句柄（带唯一 token，避免旧请求 defer 误删新请求）
 	chatMu      sync.Mutex
-	chatCancels map[string]context.CancelFunc
+	chatCancels map[string]*chatCancelEntry
+	chatSeq     uint64
+}
+
+type chatCancelEntry struct {
+	cancel context.CancelFunc
+	token  uint64
 }
 
 func NewApp() *App {
@@ -58,7 +64,7 @@ func NewApp() *App {
 		configErr:   cfgErr,
 		results:     make(map[string]string),
 		entries:     make(map[string]ReportEntry),
-		chatCancels: make(map[string]context.CancelFunc),
+		chatCancels: make(map[string]*chatCancelEntry),
 	}
 }
 
@@ -731,7 +737,8 @@ func (a *App) ChatWithA2A(modelID, agentID, prompt, historyJSON string) ChatAndS
 //   - 完成后把本轮追加到会话文件；CancelChat(requestID) 可中断大模型流或 A2A 等待
 func (a *App) ChatWithA2AStream(requestID, conversationID, modelID, agentID, prompt string) ChatAndSendResult {
 	fail := func(stage, msg string) ChatAndSendResult {
-		return ChatAndSendResult{Stage: stage, Error: msg, Prompt: prompt, ConversationID: conversationID}
+		// 输入阶段失败不会写入会话文件，因此不返回 ConversationID/Persisted，前端不会追加幽灵轮次。
+		return ChatAndSendResult{Stage: stage, Error: msg, Prompt: prompt}
 	}
 	modelCfg, agentCfg, profile, err := a.lookupChatTargets(modelID, agentID)
 	if err != nil {
@@ -757,17 +764,22 @@ func (a *App) ChatWithA2AStream(requestID, conversationID, modelID, agentID, pro
 	ctx, cancel := context.WithCancel(context.Background())
 	a.chatMu.Lock()
 	if a.chatCancels == nil {
-		a.chatCancels = make(map[string]context.CancelFunc)
+		a.chatCancels = make(map[string]*chatCancelEntry)
 	}
+	a.chatSeq++
+	entry := &chatCancelEntry{cancel: cancel, token: a.chatSeq}
 	if old, exists := a.chatCancels[requestID]; exists {
-		old()
+		old.cancel()
 	}
-	a.chatCancels[requestID] = cancel
+	a.chatCancels[requestID] = entry
 	a.chatMu.Unlock()
 	defer func() {
 		cancel()
 		a.chatMu.Lock()
-		delete(a.chatCancels, requestID)
+		// 只有当前 map 中仍是本请求的句柄时才删除，避免旧请求误删同 requestID 的新请求。
+		if cur, ok := a.chatCancels[requestID]; ok && cur == entry {
+			delete(a.chatCancels, requestID)
+		}
 		a.chatMu.Unlock()
 	}()
 
@@ -799,6 +811,7 @@ func (a *App) ChatWithA2AStream(requestID, conversationID, modelID, agentID, pro
 		res.Error += "会话保存失败: " + saveErr.Error()
 	} else {
 		res.ConversationID = saved.ID
+		res.Persisted = true
 	}
 	a.recordChatResult(modelCfg, agentCfg, profile, res)
 	return res
@@ -807,12 +820,12 @@ func (a *App) ChatWithA2AStream(requestID, conversationID, modelID, agentID, pro
 // CancelChat 取消指定 requestID 的流式对话（中断大模型 SSE 读取或 A2A 等待/轮询）。
 func (a *App) CancelChat(requestID string) string {
 	a.chatMu.Lock()
-	cancel := a.chatCancels[requestID]
+	entry := a.chatCancels[requestID]
 	a.chatMu.Unlock()
-	if cancel == nil {
+	if entry == nil || entry.cancel == nil {
 		return "没有正在进行的对话请求"
 	}
-	cancel()
+	entry.cancel()
 	return "已请求取消"
 }
 
@@ -1005,6 +1018,7 @@ func (a *App) SetMCPExpectation(idx int, exp *ExpectConfig) string {
 	}
 	delete(a.results, next[idx].ID)
 	delete(a.entries, next[idx].ID)
+	a.prodArmed = ""
 	return ""
 }
 
@@ -1032,6 +1046,7 @@ func (a *App) SetA2AExpectation(idx int, exp *ExpectConfig) string {
 	}
 	delete(a.results, next[idx].ID)
 	delete(a.entries, next[idx].ID)
+	a.prodArmed = ""
 	return ""
 }
 

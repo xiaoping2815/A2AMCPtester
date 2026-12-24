@@ -285,7 +285,7 @@ func TestConversationPersistenceAndBidirectionalContext(t *testing.T) {
 		t.Fatalf("expected no conversations initially: %+v", list)
 	}
 	res1 := app.ChatWithA2AStream("req-1", "", "ai-one", "a2a-one", "第一轮问题")
-	if !res1.Success || res1.ConversationID == "" || res1.LLM.Content != "第1轮模型回答" || res1.A2A.Response != "第1轮Agent回复" {
+	if !res1.Success || !res1.Persisted || res1.ConversationID == "" || res1.LLM.Content != "第1轮模型回答" || res1.A2A.Response != "第1轮Agent回复" {
 		t.Fatalf("first streamed turn failed: %+v", res1)
 	}
 	convID := res1.ConversationID
@@ -304,7 +304,7 @@ func TestConversationPersistenceAndBidirectionalContext(t *testing.T) {
 	}
 
 	res2 := app.ChatWithA2AStream("req-2", convID, "ai-one", "a2a-one", "第二轮问题")
-	if !res2.Success || res2.ConversationID != convID || res2.LLM.Content != "第2轮模型回答" || res2.A2A.Response != "第2轮Agent回复" {
+	if !res2.Success || !res2.Persisted || res2.ConversationID != convID || res2.LLM.Content != "第2轮模型回答" || res2.A2A.Response != "第2轮Agent回复" {
 		t.Fatalf("second streamed turn failed: %+v", res2)
 	}
 	list = app.ListConversations()
@@ -436,7 +436,7 @@ func TestAppChatWithA2AStreamCancel(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("ChatWithA2AStream did not stop after cancel")
 	}
-	if !res.Canceled || res.Success || res.LLM.Success || !strings.Contains(res.Error, "取消") {
+	if !res.Canceled || res.Success || res.LLM.Success || !res.Persisted || !strings.Contains(res.Error, "取消") {
 		t.Fatalf("unexpected canceled result: %+v", res)
 	}
 	if !strings.Contains(res.LLM.Content, "取消前已输出") {

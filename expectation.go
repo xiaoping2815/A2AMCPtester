@@ -322,6 +322,8 @@ func ApplyA2AExpectations(r *A2AResult, exp *ExpectConfig) {
 					addCheck(&checks, "require_streaming", CheckFail, "未执行 message/stream 流式测试")
 				case strings.HasPrefix(r.StreamingTest, "失败:"):
 					addCheck(&checks, "require_streaming", CheckFail, "流式测试失败: "+strings.TrimSpace(strings.TrimPrefix(r.StreamingTest, "失败:")))
+				case len(r.StreamStates) > 0 && a2aStateIsFailure(normalizeA2AState(r.StreamStates[len(r.StreamStates)-1])):
+					addCheck(&checks, "require_streaming", CheckFail, fmt.Sprintf("流式任务终态为 %s（失败/取消/拒绝）", r.StreamStates[len(r.StreamStates)-1]))
 				case len(r.StreamStates) > 0 && normalizeA2AState(r.StreamStates[len(r.StreamStates)-1]) != "completed":
 					addCheck(&checks, "require_streaming", CheckWarn, fmt.Sprintf("流式已建立，但末态为 %s 而非 completed（仅警告）", r.StreamStates[len(r.StreamStates)-1]))
 				default:
@@ -333,10 +335,20 @@ func ApplyA2AExpectations(r *A2AResult, exp *ExpectConfig) {
 				}
 			}
 			if exp.RequireMessage {
-				if r.MessageSent {
-					addCheck(&checks, "require_message", CheckOK, "message/send 调用成功")
-				} else {
+				state := normalizeA2AState(r.TaskState)
+				switch {
+				case !r.MessageSent:
 					addCheck(&checks, "require_message", CheckFail, "message/send 未成功")
+				case state != "" && state != "completed":
+					if a2aStateIsFailure(state) {
+						addCheck(&checks, "require_message", CheckFail, fmt.Sprintf("message/send 返回的任务终态为 %s", r.TaskState))
+					} else if a2aStateNeedsExternalAction(state) {
+						addCheck(&checks, "require_message", CheckFail, fmt.Sprintf("message/send 返回的任务需要人工处理: %s", r.TaskState))
+					} else {
+						addCheck(&checks, "require_message", CheckFail, fmt.Sprintf("message/send 返回的任务未完成: %s", r.TaskState))
+					}
+				default:
+					addCheck(&checks, "require_message", CheckOK, "message/send 调用成功")
 				}
 			}
 			if want := strings.TrimSpace(exp.ResponseContains); want != "" {

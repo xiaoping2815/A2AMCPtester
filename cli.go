@@ -119,40 +119,9 @@ func runCLIChat(baseURL, model, apiKey, a2aURL, prompt string) int {
 	return 1
 }
 
-// runCLIBatch 执行 --cli all / report：配置损坏、报告写入失败或任一批量目标失败都返回非0。
+// runCLIBatch 保留旧入口，统一委托给支持多格式与四态判定的 runCLIBatchExtra。
 func runCLIBatch() {
-	cfg, cfgErr := LoadConfig()
-	if cfgErr != "" {
-		fmt.Fprintln(os.Stderr, "⚠ "+cfgErr)
-		os.Exit(1)
-	}
-	entries := runAllEntries()
-	if len(entries) == 0 {
-		fmt.Println("配置中没有任何目标")
-		fmt.Printf("配置文件: %s\n", ConfigPath())
-		if len(cfg.MCPServers) == 0 && len(cfg.A2AAgents) == 0 {
-			fmt.Println("提示: 配置已读取成功，但 mcp_servers / a2a_agents 均为空")
-		}
-		return
-	}
-	path := DefaultReportPath()
-	if err := WriteHTML(path, "A2AMCP 批量测试报告", entries); err != nil {
-		fmt.Fprintln(os.Stderr, "报告写入失败:", err)
-		os.Exit(1)
-	}
-	pass, fail := 0, 0
-	for _, e := range entries {
-		if e.Connected {
-			pass++
-		} else {
-			fail++
-			fmt.Fprintf(os.Stderr, "❌ %s %s (%s) 未通过\n", e.Kind, e.Name, e.URL)
-		}
-	}
-	fmt.Printf("批量完成: %d 项（成功 %d / 失败 %d），报告: %s\n", len(entries), pass, fail, path)
-	if fail > 0 {
-		os.Exit(1)
-	}
+	os.Exit(runCLIBatchExtra("report", nil))
 }
 
 func runCLIServe(args []string) {

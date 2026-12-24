@@ -17,6 +17,29 @@ import (
 
 const maxConversationTitleRunes = 40
 
+// 会话持久化与多轮上下文的大小上限，避免超大 A2A 回复/推理内容撑爆 JSON 与模型上下文。
+const (
+	maxConversationLLMContentRunes  = 16000
+	maxConversationReasoningRunes   = 8000
+	maxConversationA2AResponseRunes = 16000
+	maxConversationLogEntries       = 50
+	maxConversationLogRunes         = 500
+	maxHistoryLLMContentRunes       = 8000
+	maxHistoryA2AReplyRunes         = 4000
+)
+
+// clipRunes 按 Unicode 字符截断并保留原始换行，超限时追加省略号。
+func clipRunes(s string, max int) string {
+	if max <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max]) + "…"
+}
+
 var conversationMu sync.Mutex
 
 type ConversationTurn struct {
@@ -273,6 +296,15 @@ func appendConversationTurn(conversationID, modelID, agentID, modelLabel, agentL
 		Success: res.Success, Canceled: res.Canceled, Error: res.Error, Stage: res.Stage,
 		LLM: res.LLM, A2A: res.A2A, TotalLatencyMs: res.TotalLatencyMs,
 	}
+	turn.LLM.Content = clipRunes(turn.LLM.Content, maxConversationLLMContentRunes)
+	turn.LLM.ReasoningContent = clipRunes(turn.LLM.ReasoningContent, maxConversationReasoningRunes)
+	turn.A2A.Response = clipRunes(turn.A2A.Response, maxConversationA2AResponseRunes)
+	if len(turn.A2A.Log) > maxConversationLogEntries {
+		turn.A2A.Log = append([]string(nil), turn.A2A.Log[:maxConversationLogEntries]...)
+	}
+	for i := range turn.A2A.Log {
+		turn.A2A.Log[i] = clipRunes(turn.A2A.Log[i], maxConversationLogRunes)
+	}
 	c.Turns = append(c.Turns, turn)
 	if len(c.Turns) == 1 {
 		c.Title = strings.TrimSpace(truncate(strings.TrimSpace(prompt), maxConversationTitleRunes))
@@ -296,23 +328,27 @@ func conversationHistory(c *Conversation) []ChatMessage {
 	if c == nil || len(c.Turns) == 0 {
 		return nil
 	}
-	turns := c.Turns
 	maxTurns := maxOpenAIHistoryTurn / 2
 	if maxTurns < 1 {
 		maxTurns = 1
 	}
-	if len(turns) > maxTurns {
-		turns = turns[len(turns)-maxTurns:]
-	}
-	history := make([]ChatMessage, 0, len(turns)*2)
-	for _, t := range turns {
+	// 先过滤失败/取消/空轮次，再取最近 maxTurns 个成功轮次；避免最近失败把更早的成功上下文挤掉。
+	valid := make([]ConversationTurn, 0, len(c.Turns))
+	for _, t := range c.Turns {
 		if !t.Success || strings.TrimSpace(t.Prompt) == "" || strings.TrimSpace(t.LLM.Content) == "" {
 			continue
 		}
+		valid = append(valid, t)
+	}
+	if len(valid) > maxTurns {
+		valid = valid[len(valid)-maxTurns:]
+	}
+	history := make([]ChatMessage, 0, len(valid)*2)
+	for _, t := range valid {
 		history = append(history, ChatMessage{Role: "user", Content: t.Prompt})
-		assistant := "【你上一轮发给 A2A Agent 的消息】\n" + strings.TrimSpace(t.LLM.Content)
+		assistant := "【你上一轮发给 A2A Agent 的消息】\n" + clipRunes(strings.TrimSpace(t.LLM.Content), maxHistoryLLMContentRunes)
 		if reply := strings.TrimSpace(t.A2A.Response); reply != "" {
-			assistant += "\n\n【A2A Agent 的回复】\n" + reply
+			assistant += "\n\n【A2A Agent 的回复】\n" + clipRunes(reply, maxHistoryA2AReplyRunes)
 		}
 		history = append(history, ChatMessage{Role: "assistant", Content: assistant})
 	}

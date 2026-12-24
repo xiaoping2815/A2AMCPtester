@@ -276,7 +276,14 @@ func httpClient() *http.Client {
 			if len(via) >= 10 {
 				return fmt.Errorf("重定向次数过多")
 			}
-			return validateOAuthURL(req.URL.String(), "OAuth 重定向目标")
+			if err := validateOAuthURL(req.URL.String(), "OAuth 重定向目标"); err != nil {
+				return err
+			}
+			// 元数据/令牌/注册请求可能携带授权码或 client_secret，只允许同源重定向。
+			if len(via) > 0 && !sameOriginURL(via[0].URL, req.URL) {
+				return fmt.Errorf("拒绝跨源 OAuth 重定向，避免泄露授权码或客户端凭据")
+			}
+			return nil
 		},
 	}
 }

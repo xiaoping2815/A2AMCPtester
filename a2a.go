@@ -547,6 +547,11 @@ func TestA2A(baseURL, authHeader string) A2AResult {
 	if err := rpcPost(client, endpoint, rpcAuth, "message/send", map[string]interface{}{"message": msg}, &result); err == nil {
 		result.MessageSent = true
 		result.Log = append(result.Log, "  ✅ message/send 成功")
+		// 异步 Task：继续 tasks/get 轮询到终态/人工处理/超时，避免把 working 当最终结果。
+		state := normalizeA2AState(result.TaskState)
+		if state != "" && !isTerminalA2AState(state) && !a2aStateNeedsExternalAction(state) && result.TaskID != "" {
+			pollA2ATaskForTest(client, endpoint, rpcAuth, &result)
+		}
 	}
 
 	// message/stream
@@ -557,7 +562,14 @@ func TestA2A(baseURL, authHeader string) A2AResult {
 			result.StreamingTest = fmt.Sprintf("失败: %v", err)
 			result.Log = append(result.Log, fmt.Sprintf("  ❌ %v", err))
 		} else {
-			if text == "" {
+			lastState := ""
+			if len(states) > 0 {
+				lastState = normalizeA2AState(states[len(states)-1])
+			}
+			if a2aStateIsFailure(lastState) {
+				result.StreamingTest = fmt.Sprintf("失败: 流式任务终态 %s", states[len(states)-1])
+				result.Log = append(result.Log, fmt.Sprintf("  ❌ %s", result.StreamingTest))
+			} else if text == "" {
 				result.StreamingTest = fmt.Sprintf("已建立 SSE，状态序列 %s", strings.Join(states, " → "))
 			} else {
 				result.StreamingTest = fmt.Sprintf("文本: %s", truncate(text, 200))
@@ -566,15 +578,65 @@ func TestA2A(baseURL, authHeader string) A2AResult {
 			if result.TaskID == "" {
 				result.TaskID = taskID
 			}
-			if result.TaskState == "" && len(states) > 0 {
-				result.TaskState = states[len(states)-1]
+			if len(states) > 0 {
+				last := states[len(states)-1]
+				if result.TaskState == "" || !isTerminalA2AState(normalizeA2AState(result.TaskState)) {
+					result.TaskState = last
+				}
 			}
-			result.Log = append(result.Log, fmt.Sprintf("  ✅ %s", result.StreamingTest))
+			if !a2aStateIsFailure(lastState) {
+				result.Log = append(result.Log, fmt.Sprintf("  ✅ %s", result.StreamingTest))
+			}
 		}
 	}
 
 	result.LatencyMs = uint64(time.Since(start).Milliseconds())
 	return result
+}
+
+// pollA2ATaskForTest 在 A2A 协议测试中轮询异步任务，直到终态、需要人工处理或超时。
+// 与对话链路的 sendA2AMessageContext 保持相同语义，但复用 TestA2A 的 client/result。
+func pollA2ATaskForTest(client *http.Client, endpoint, rpcAuth string, result *A2AResult) {
+	deadline := time.Now().Add(a2aTaskPollTimeout)
+	interval := a2aTaskPollInterval
+	if interval <= 0 {
+		interval = 50 * time.Millisecond
+	}
+	polls := 0
+	for {
+		if time.Now().After(deadline) {
+			result.Log = append(result.Log, fmt.Sprintf("  ⚠️ 等待任务 %s 超时（最后状态: %s）", result.TaskID, result.TaskState))
+			return
+		}
+		remaining := time.Until(deadline)
+		wait := interval
+		if wait > remaining {
+			wait = remaining
+		}
+		if wait > 0 {
+			time.Sleep(wait)
+		}
+		polls++
+		var poll A2AResult
+		if err := rpcPost(client, endpoint, rpcAuth, "tasks/get", map[string]interface{}{"id": result.TaskID}, &poll); err != nil {
+			result.Log = append(result.Log, fmt.Sprintf("  ❌ tasks/get 失败: %v", err))
+			return
+		}
+		if strings.TrimSpace(poll.MessageResponse) != "" {
+			result.MessageResponse = strings.TrimSpace(poll.MessageResponse)
+		}
+		if poll.TaskID != "" {
+			result.TaskID = poll.TaskID
+		}
+		if poll.TaskState != "" {
+			result.TaskState = poll.TaskState
+		}
+		state := normalizeA2AState(result.TaskState)
+		if isTerminalA2AState(state) || a2aStateNeedsExternalAction(state) {
+			result.Log = append(result.Log, fmt.Sprintf("  tasks/get 轮询 %d 次后到达状态 %s", polls, result.TaskState))
+			return
+		}
+	}
 }
 
 func (r *A2AResult) FormatReport() string {

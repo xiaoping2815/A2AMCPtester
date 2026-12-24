@@ -20,16 +20,28 @@ type ReportEntry struct {
 	Name      string        `json:"name"`
 	URL       string        `json:"url"`
 	Connected bool          `json:"connected"`
+	Reachable bool          `json:"reachable,omitempty"`
 	LatencyMs uint64        `json:"latency_ms"`
 	Report    string        `json:"report"`
 	Verdict   string        `json:"verdict,omitempty"`
 	Checks    []ExpectCheck `json:"checks,omitempty"`
 }
 
+// EntryVerdict 返回条目的有效判定；旧条目没有 Verdict 时按 Connected 回退为 pass/fail。
+func EntryVerdict(e ReportEntry) string {
+	if e.Verdict != "" {
+		return e.Verdict
+	}
+	if e.Connected {
+		return VerdictPass
+	}
+	return VerdictFail
+}
+
 func MCPReportEntry(name, url string, r *MCPResult) ReportEntry {
 	e := ReportEntry{
 		Kind: "MCP", Name: name, URL: url,
-		Connected: r.Connected, LatencyMs: r.LatencyMs, Report: r.FormatReport(),
+		Connected: r.Connected, Reachable: r.Connected, LatencyMs: r.LatencyMs, Report: r.FormatReport(),
 		Verdict: r.Verdict, Checks: r.Checks,
 	}
 	if r.Verdict == VerdictFail {
@@ -41,7 +53,7 @@ func MCPReportEntry(name, url string, r *MCPResult) ReportEntry {
 func A2AReportEntry(name, url string, r *A2AResult) ReportEntry {
 	e := ReportEntry{
 		Kind: "A2A", Name: name, URL: url,
-		Connected: r.Connected, LatencyMs: r.LatencyMs, Report: r.FormatReport(),
+		Connected: r.Connected, Reachable: r.Connected, LatencyMs: r.LatencyMs, Report: r.FormatReport(),
 		Verdict: r.Verdict, Checks: r.Checks,
 	}
 	if r.Verdict == VerdictFail {
@@ -268,7 +280,11 @@ func RenderHTML(title string, entries []ReportEntry) string {
 	var details strings.Builder
 	for _, e := range entries {
 		conn := "连通"
-		if !e.Connected {
+		reachable := e.Connected
+		if e.Verdict != "" {
+			reachable = e.Reachable
+		}
+		if !reachable {
 			conn = "未连通"
 		}
 		vLabel := ""

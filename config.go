@@ -120,10 +120,12 @@ func ResolveSecret(v string) string {
 	}
 	if strings.HasPrefix(v, "file:") {
 		data, err := os.ReadFile(strings.TrimPrefix(v, "file:"))
-		if err == nil {
-			line := strings.SplitN(string(data), "\n", 2)[0]
-			return strings.TrimSpace(line)
+		if err != nil {
+			// 文件缺失/不可读时返回空串，绝不能把 "file:路径" 字面量当密钥发送。
+			return ""
 		}
+		line := strings.SplitN(string(data), "\n", 2)[0]
+		return strings.TrimSpace(strings.TrimPrefix(line, "\uFEFF"))
 	}
 	return v
 }
@@ -305,15 +307,36 @@ func (c *AppConfig) migrate() {
 			c.MCPServers[i].ID = NewID("mcp")
 		}
 	}
+	seenMCP := map[string]bool{}
+	for i := range c.MCPServers {
+		if seenMCP[c.MCPServers[i].ID] {
+			c.MCPServers[i].ID = NewID("mcp")
+		}
+		seenMCP[c.MCPServers[i].ID] = true
+	}
 	for i := range c.A2AAgents {
 		if c.A2AAgents[i].ID == "" {
 			c.A2AAgents[i].ID = NewID("a2a")
 		}
 	}
+	seenA2A := map[string]bool{}
+	for i := range c.A2AAgents {
+		if seenA2A[c.A2AAgents[i].ID] {
+			c.A2AAgents[i].ID = NewID("a2a")
+		}
+		seenA2A[c.A2AAgents[i].ID] = true
+	}
 	for i := range c.OpenAICfgs {
 		if c.OpenAICfgs[i].ID == "" {
 			c.OpenAICfgs[i].ID = NewID("ai")
 		}
+	}
+	seenAI := map[string]bool{}
+	for i := range c.OpenAICfgs {
+		if seenAI[c.OpenAICfgs[i].ID] {
+			c.OpenAICfgs[i].ID = NewID("ai")
+		}
+		seenAI[c.OpenAICfgs[i].ID] = true
 	}
 }
 
@@ -486,6 +509,9 @@ func ValidateURL(s string) error {
 	}
 	if u.Opaque != "" || u.Host == "" || u.Hostname() == "" {
 		return fmt.Errorf("URL 缺少合法的主机名")
+	}
+	if u.User != nil {
+		return fmt.Errorf("URL 不允许携带用户名/密码，请改用鉴权配置或 env:/file: 凭据引用")
 	}
 	// 端口必须为 1-65535 的数字；url.Parse 已拒绝非数字端口，这里补充范围与空端口校验。
 	if strings.HasSuffix(u.Host, ":") {

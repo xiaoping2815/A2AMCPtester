@@ -75,6 +75,7 @@ type ChatAndSendResult struct {
 	A2A            A2AMessageResult `json:"a2a"`
 	TotalLatencyMs uint64           `json:"total_latency_ms"`
 	ConversationID string           `json:"conversation_id,omitempty"`
+	Persisted      bool             `json:"persisted,omitempty"`
 }
 
 // ─── OpenAI 兼容 /chat/completions ─────────────────────────────────────────

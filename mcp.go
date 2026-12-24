@@ -538,6 +538,7 @@ func dedupeVersions(in []string) []string {
 
 func TestMCP(url, authHeader, versionPref string, versions []string) MCPResult {
 	start := time.Now()
+	versionPref = strings.TrimSpace(versionPref)
 	auto := versionPref == "" || versionPref == "auto"
 	result := MCPResult{AutoDetected: auto}
 
@@ -547,7 +548,8 @@ func TestMCP(url, authHeader, versionPref string, versions []string) MCPResult {
 		return result
 	}
 
-	client := &http.Client{Timeout: 30 * time.Second}
+	// 与 A2A 客户端一致：跨源或 HTTPS→HTTP 降级重定向时移除 Authorization。
+	client := newA2AClient(30 * time.Second)
 
 	var tryList []string
 	var supported []string
@@ -774,7 +776,7 @@ func CallTool(url, authHeader, tool string, args map[string]interface{}) (string
 	if strings.TrimSpace(tool) == "" {
 		return "", fmt.Errorf("工具名不能为空")
 	}
-	client := &http.Client{Timeout: 60 * time.Second}
+	client := newA2AClient(60 * time.Second)
 	conn := &mcpConn{client: client, url: url, authHeader: authHeader}
 
 	// 必须先 initialize（自动版本回退）并发送 initialized 通知，再 tools/call。

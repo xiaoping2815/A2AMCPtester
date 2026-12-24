@@ -336,7 +336,6 @@ func TestValidateURLHardening(t *testing.T) {
 		"http://localhost:8080/",
 		"http://[::1]:8080/mcp",
 		"http://[::1]/mcp",
-		"https://user:pass@example.com:443/path?q=a%20b#frag",
 		"https://example.com/path%20with%20encoded%2Fslash",
 		"HTTPS://Example.COM/Path?X=1#F",
 		"http://mcp.58pic.com/mcp",
@@ -379,6 +378,8 @@ func TestValidateURLHardening(t *testing.T) {
 		"http://example.com/\u00a0mcp",
 		"http://example.com/%zz",
 		"http://[::1]:8080/mcp\n",
+		"https://user:pass@example.com:443/path?q=a%20b#frag",
+		"https://user@example.com/mcp",
 	}
 	for _, raw := range invalid {
 		if err := ValidateURL(raw); err == nil {

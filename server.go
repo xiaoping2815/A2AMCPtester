@@ -406,6 +406,30 @@ func handleMCPRequest(inst *serverInstance, w http.ResponseWriter, r *http.Reque
 		writeJSONRPCError(w, http.StatusBadRequest, errID, jsonRPCInvalidRequest, "invalid request: method 必须是非空字符串")
 		return
 	}
+	// MCP-Protocol-Version：客户端在后续请求中携带时必须属于服务端支持集合，否则 400。
+	requestedVersion := strings.TrimSpace(r.Header.Get("MCP-Protocol-Version"))
+	if requestedVersion != "" {
+		cfg, _ := LoadConfig()
+		versions := DefaultVersions()
+		if cfg != nil && len(cfg.ProtocolVersions) > 0 {
+			versions = cfg.ProtocolVersions
+		}
+		supported := false
+		for _, v := range versions {
+			if v == requestedVersion {
+				supported = true
+				break
+			}
+		}
+		if !supported {
+			var errID interface{}
+			if hasID {
+				errID = idVal
+			}
+			writeJSONRPCError(w, http.StatusBadRequest, errID, jsonRPCInvalidRequest, "unsupported MCP-Protocol-Version: "+requestedVersion)
+			return
+		}
+	}
 
 	var params map[string]interface{}
 	if rawParams, exists := obj["params"]; exists && rawParams != nil {
@@ -424,8 +448,11 @@ func handleMCPRequest(inst *serverInstance, w http.ResponseWriter, r *http.Reque
 	}
 
 	if !hasID {
-		// 通知：执行但不返回 result/error 响应体。
-		_, _ = dispatch(method, params)
+		// 通知：只处理协议通知，不执行 tools/call 等有副作用的请求方法，也不返回响应体。
+		switch method {
+		case "notifications/initialized", "notifications/cancelled":
+			_, _ = dispatch(method, params)
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusAccepted)
 		return
@@ -442,6 +469,15 @@ func handleMCPRequest(inst *serverInstance, w http.ResponseWriter, r *http.Reque
 		}
 		writeJSONRPCError(w, http.StatusOK, idVal, code, message)
 		return
+	}
+	if method == "initialize" {
+		if rm, ok := result.(map[string]interface{}); ok {
+			if pv, ok := rm["protocolVersion"].(string); ok && pv != "" {
+				w.Header().Set("MCP-Protocol-Version", pv)
+			}
+		}
+	} else if requestedVersion != "" {
+		w.Header().Set("MCP-Protocol-Version", requestedVersion)
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"jsonrpc": "2.0",
@@ -571,11 +607,37 @@ func callTool(name string, args map[string]interface{}) (string, error) {
 		return listTargets(), nil
 	case "check_mcp":
 		url, auth := resolveMCP(args)
-		r := TestMCP(url, auth, "auto", DefaultVersions())
+		cfg, _ := LoadConfig()
+		versions := DefaultVersions()
+		if cfg != nil && len(cfg.ProtocolVersions) > 0 {
+			versions = cfg.ProtocolVersions
+		}
+		r := TestMCP(url, auth, "auto", versions)
+		var exp *ExpectConfig
+		if cfg != nil {
+			for _, s := range cfg.MCPServers {
+				if s.URL == url {
+					exp = s.Expect
+					break
+				}
+			}
+		}
+		ApplyMCPExpectations(&r, exp)
 		return r.FormatReport(), nil
 	case "check_a2a":
 		url, auth := resolveA2A(args)
 		r := TestA2A(url, auth)
+		cfg, _ := LoadConfig()
+		var exp *ExpectConfig
+		if cfg != nil {
+			for _, a := range cfg.A2AAgents {
+				if a.URL == url {
+					exp = a.Expect
+					break
+				}
+			}
+		}
+		ApplyA2AExpectations(&r, exp)
 		return r.FormatReport(), nil
 	case "call_mcp_tool":
 		url, auth := resolveMCP(args)
@@ -683,11 +745,37 @@ func resolveReportPath(out string) (string, error) {
 	if !pathWithinDir(reportDirAbs, candidateAbs) {
 		return "", fmt.Errorf("out 不能超出报告目录")
 	}
-	// 拒绝把已存在的符号链接作为写入目标（避免通过链接逃逸出报告目录）。
-	if info, err := os.Lstat(candidateAbs); err == nil && info.Mode()&os.ModeSymlink != 0 {
-		return "", fmt.Errorf("out 不能指向符号链接")
+	// 拒绝路径中任何已存在的符号链接（包括父目录），避免通过链接逃逸出报告目录。
+	if hasSymlinkComponent(reportDirAbs, candidateAbs) {
+		return "", fmt.Errorf("out 不能指向符号链接或经过符号链接目录")
 	}
 	return filepath.Join(reportDir, cleaned), nil
+}
+
+// hasSymlinkComponent 检查 candidateAbs 相对 baseAbs 的每一级已存在路径是否为符号链接。
+func hasSymlinkComponent(baseAbs, candidateAbs string) bool {
+	rel, err := filepath.Rel(baseAbs, candidateAbs)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return true
+	}
+	cur := baseAbs
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		info, err := os.Lstat(cur)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return false // 更深的路径尚不存在，不可能已是符号链接
+			}
+			return true // 无法确认时保守拒绝
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func pathWithinDir(dirAbs, candidateAbs string) bool {
@@ -835,23 +923,26 @@ func runAllSummary() string {
 	if len(entries) == 0 {
 		return "配置中没有任何测试目标"
 	}
-	pass, fail := 0, 0
+	pass, warn, fail, unverified := 0, 0, 0, 0
 	for _, e := range entries {
-		if e.Connected {
+		switch EntryVerdict(e) {
+		case VerdictPass:
 			pass++
-		} else {
+		case VerdictWarn:
+			warn++
+		case VerdictUnverified:
+			unverified++
+		default:
 			fail++
 		}
 	}
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("批量结果: %d 项（成功 %d / 失败 %d）\n", len(entries), pass, fail))
+	b.WriteString(fmt.Sprintf("批量结果: %d 项（通过 %d / 警告 %d / 失败 %d / 未验证 %d）\n", len(entries), pass, warn, fail, unverified))
 	for _, e := range entries {
-		status := "✅"
-		if !e.Connected {
-			status = "❌"
-		}
+		v := EntryVerdict(e)
+		status := VerdictIcon(v)
 		b.WriteString(fmt.Sprintf("[%s] %s %s — %s（%d ms）\n",
-			status, e.Kind, e.Name, e.URL, e.LatencyMs))
+			status+" "+VerdictLabel(v), e.Kind, e.Name, e.URL, e.LatencyMs))
 	}
 	return b.String()
 }

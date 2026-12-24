@@ -32,7 +32,7 @@ const parseTemperatureValue = (raw) => {
   if (s === '') return 0.7
   if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(s)) return NaN
   const n = Number(s)
-  if (!Number.isFinite(n) || n < 0) return NaN
+  if (!Number.isFinite(n) || n < 0 || n > 2) return NaN
   return n
 }
 
@@ -50,7 +50,7 @@ const temperatureRule = {
   validator: (_, value) => {
     const s = value === undefined || value === null ? '' : String(value).trim()
     if (s === '') return Promise.resolve()
-    if (Number.isNaN(parseTemperatureValue(s))) return Promise.reject(new Error('temperature 需为不小于 0 的数字，留空默认 0.7'))
+    if (Number.isNaN(parseTemperatureValue(s))) return Promise.reject(new Error('temperature 需为 0~2 的数字，留空默认 0.7'))
     return Promise.resolve()
   },
 }
@@ -1175,6 +1175,13 @@ function OpenAIPage({ config, onSave }) {
         message.error(msg)
         return
       }
+      // 输入阶段错误/会话保存失败不会写入会话文件：不要追加本地幽灵轮次。
+      if (!res.persisted) {
+        const msg = res.error || '对话失败（本轮未保存）'
+        setChatError(msg)
+        message.error(msg)
+        return
+      }
       const turn = {
         id: genConfigId('turn'),
         time: new Date().toISOString(),
@@ -1220,7 +1227,7 @@ function OpenAIPage({ config, onSave }) {
     let v
     try { v = await form.validateFields() } catch { return }
     const temperature = parseTemperatureValue(v.temp)
-    if (Number.isNaN(temperature)) { message.error('temperature 非法：请输入不小于 0 的数字，留空默认 0.7'); return }
+    if (Number.isNaN(temperature)) { message.error('temperature 非法：请输入 0~2 的数字，留空默认 0.7'); return }
     const maxTokens = parseMaxTokensValue(v.max)
     if (Number.isNaN(maxTokens)) { message.error('max_tokens 非法：请输入不小于 0 的整数（0 或留空为不传）'); return }
     const newCfg = JSON.parse(JSON.stringify(config))

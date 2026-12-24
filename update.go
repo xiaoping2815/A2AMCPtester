@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"encoding/json"
 	"fmt"
@@ -19,7 +20,7 @@ import (
 const (
 	githubRepo     = "xiaoping2815/A2AMCPtester"
 	githubAPI      = "https://api.github.com/repos/" + githubRepo + "/releases/latest"
-	currentVersion = "0.18.0"
+	currentVersion = "0.18.1"
 
 	maxUpdateBytes   = 200 << 20 // 200 MiB，防止错误响应/恶意响应写爆磁盘
 	maxReleaseBytes  = 2 << 20   // GitHub Release API 响应上限
@@ -193,6 +194,24 @@ func expectedAssetName(goos string) string {
 	}
 }
 
+// updatePlatformSupported 当前发布产物只有 Windows amd64 与 macOS arm64。
+// Intel Mac 不能下载 arm64 包冒充可用更新，应明确提示手动处理。
+func updatePlatformSupported(goos, goarch string) error {
+	switch goos {
+	case "windows":
+		if goarch != "amd64" {
+			return fmt.Errorf("当前仅提供 Windows amd64 更新包，当前架构 %s 不支持自动更新", goarch)
+		}
+	case "darwin":
+		if goarch != "arm64" {
+			return fmt.Errorf("当前仅提供 macOS Apple Silicon (arm64) 更新包，Intel Mac (%s) 请前往 GitHub Releases 手动下载或自行构建", goarch)
+		}
+	default:
+		return fmt.Errorf("当前平台(%s)不支持自动更新", goos)
+	}
+	return nil
+}
+
 func validateAssetURL(raw string) error {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil {
@@ -292,6 +311,9 @@ func CheckUpdateDetailed() (UpdateInfo, error) {
 	if !newer {
 		return info, nil
 	}
+	if err := updatePlatformSupported(runtime.GOOS, runtime.GOARCH); err != nil {
+		return UpdateInfo{}, fmt.Errorf("检查更新失败: %v", err)
+	}
 	asset, ok := selectReleaseAsset(release.Assets, runtime.GOOS)
 	if !ok {
 		return UpdateInfo{}, fmt.Errorf("检查更新失败: 版本 %s 没有适用于当前平台(%s)的发布产物", latest, runtime.GOOS)
@@ -390,15 +412,39 @@ func validateBinaryFile(path, goos string) error {
 		if len(head) < 2 || head[0] != 'M' || head[1] != 'Z' {
 			return fmt.Errorf("下载内容不是有效的 Windows 可执行文件 (MZ)")
 		}
-		if len(head) >= 0x40 {
-			off := int(head[0x3c]) | int(head[0x3d])<<8 | int(head[0x3e])<<16 | int(head[0x3f])<<24
-			if off > 0 && off+4 <= len(head) && !bytes.Equal(head[off:off+4], []byte{'P', 'E', 0, 0}) {
-				return fmt.Errorf("下载内容不是有效的 PE 可执行文件")
-			}
+		if len(head) < 0x40 {
+			return fmt.Errorf("下载内容不是有效的 PE 可执行文件（缺少 DOS 头）")
+		}
+		off := int(head[0x3c]) | int(head[0x3d])<<8 | int(head[0x3e])<<16 | int(head[0x3f])<<24
+		if off < 0x40 {
+			return fmt.Errorf("下载内容不是有效的 PE 可执行文件（e_lfanew 非法）")
+		}
+		var sig [4]byte
+		if _, err := f.ReadAt(sig[:], int64(off)); err != nil || !bytes.Equal(sig[:], []byte{'P', 'E', 0, 0}) {
+			return fmt.Errorf("下载内容不是有效的 PE 可执行文件")
 		}
 	case "darwin":
 		if len(head) < 4 || !(head[0] == 0x50 && head[1] == 0x4b && (head[2] == 0x03 || head[2] == 0x05 || head[2] == 0x07)) {
 			return fmt.Errorf("下载内容不是有效的 zip 压缩包")
+		}
+		zr, err := zip.OpenReader(path)
+		if err != nil {
+			return fmt.Errorf("下载内容不是有效的 zip 压缩包: %v", err)
+		}
+		defer zr.Close()
+		foundApp := false
+		for _, zf := range zr.File {
+			name := strings.TrimPrefix(zf.Name, "./")
+			if strings.HasPrefix(name, "/") || strings.Contains(name, "..") {
+				continue
+			}
+			if strings.HasSuffix(name, ".app/Contents/MacOS/a2amcp-tester") {
+				foundApp = true
+				break
+			}
+		}
+		if !foundApp {
+			return fmt.Errorf("下载的 zip 中未找到 a2amcp-tester.app/Contents/MacOS/a2amcp-tester")
 		}
 	default:
 		return fmt.Errorf("当前平台不支持自动更新校验")
@@ -413,8 +459,14 @@ func DownloadAndUpdate(assetURL string) string {
 	}
 	switch runtime.GOOS {
 	case "darwin":
+		if err := updatePlatformSupported(runtime.GOOS, runtime.GOARCH); err != nil {
+			return "更新失败: " + err.Error()
+		}
 		return downloadForManualInstall(assetURL)
 	case "windows":
+		if err := updatePlatformSupported(runtime.GOOS, runtime.GOARCH); err != nil {
+			return "更新失败: " + err.Error()
+		}
 		return downloadAndReplace(assetURL)
 	default:
 		return "当前平台不支持自动更新，请前往 GitHub Releases 手动下载"
