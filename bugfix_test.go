@@ -3,12 +3,15 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -562,4 +565,50 @@ func TestBugfixMigrateDeduplicatesIDs(t *testing.T) {
 	check("MCP", []string{cfg.MCPServers[0].ID, cfg.MCPServers[1].ID, cfg.MCPServers[2].ID})
 	check("A2A", []string{cfg.A2AAgents[0].ID, cfg.A2AAgents[1].ID, cfg.A2AAgents[2].ID})
 	check("OpenAI", []string{cfg.OpenAICfgs[0].ID, cfg.OpenAICfgs[1].ID, cfg.OpenAICfgs[2].ID})
+}
+
+func TestBugfixUpdateDigestVerification(t *testing.T) {
+	dir := t.TempDir()
+	data := []byte("hello update payload")
+	p := filepath.Join(dir, "asset.bin")
+	if err := os.WriteFile(p, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(data)
+	digest := "sha256:" + hex.EncodeToString(sum[:])
+	if err := verifyDownloadedFile(p, digest, int64(len(data))); err != nil {
+		t.Fatalf("valid digest/size rejected: %v", err)
+	}
+	if err := verifyDownloadedFile(p, "sha256:"+strings.Repeat("0", 64), int64(len(data))); err == nil {
+		t.Fatal("wrong digest accepted")
+	}
+	if err := verifyDownloadedFile(p, digest, int64(len(data)+1)); err == nil {
+		t.Fatal("wrong size accepted")
+	}
+	if err := verifyDownloadedFile(p, "md5:abc", 0); err == nil {
+		t.Fatal("unsupported digest format accepted")
+	}
+	if err := verifyDownloadedFile(p, "", 0); err != nil {
+		t.Fatalf("empty digest/size should be skipped for old API: %v", err)
+	}
+
+	assetName := expectedAssetName(runtime.GOOS)
+	if assetName == "" {
+		t.Skip("current platform has no update asset")
+	}
+	assetURL := "https://github.com/xiaoping2815/A2AMCPtester/releases/download/v9.9.9/" + assetName
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(ReleaseInfo{TagName: "v9.9.9", Name: "new", Assets: []ReleaseAsset{{Name: assetName, URL: assetURL, Size: int64(len(data)), Digest: digest}}})
+	}))
+	defer srv.Close()
+	oldURL := updateAPIURL
+	updateAPIURL = srv.URL
+	defer func() { updateAPIURL = oldURL }()
+	info, err := CheckUpdateDetailed()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.HasUpdate || info.AssetDigest != digest || info.AssetSize != int64(len(data)) {
+		t.Fatalf("update info missing digest/size: %+v", info)
+	}
 }

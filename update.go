@@ -3,6 +3,8 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -36,6 +38,8 @@ type ReleaseAsset struct {
 	Name string `json:"name"`
 	URL  string `json:"url"`
 	Size int64  `json:"size"`
+	// GitHub Release API 会为上传资产提供 "sha256:<hex>" 摘要；旧版本/企业实例可能为空。
+	Digest string `json:"digest"`
 }
 
 type ReleaseInfo struct {
@@ -47,11 +51,13 @@ type ReleaseInfo struct {
 
 // UpdateInfo 是结构化检查结果，供 GUI 区分“已是最新”“发现新版本”“检查失败”。
 type UpdateInfo struct {
-	Latest    string
-	Name      string
-	AssetURL  string
-	AssetName string
-	HasUpdate bool
+	Latest      string
+	Name        string
+	AssetURL    string
+	AssetName   string
+	AssetSize   int64
+	AssetDigest string
+	HasUpdate   bool
 }
 
 // ─── 语义化版本比较 ───────────────────────────────────────────────────────
@@ -259,11 +265,11 @@ func selectReleaseAsset(assets []ReleaseAsset, goos string) (ReleaseAsset, bool)
 		switch goos {
 		case "windows":
 			// 只接受主程序 exe，排除安装器/便携包/校验文件等。
-			if strings.HasSuffix(name, ".exe") && !strings.Contains(name, "installer") && !strings.Contains(name, "setup") && !strings.Contains(name, "portable") {
+			if strings.HasPrefix(name, "a2amcp-tester") && strings.HasSuffix(name, ".exe") && !strings.Contains(name, "installer") && !strings.Contains(name, "setup") && !strings.Contains(name, "portable") {
 				return a, true
 			}
 		case "darwin":
-			if strings.HasSuffix(name, ".zip") && strings.Contains(name, "darwin") && strings.Contains(name, "arm64") {
+			if strings.HasPrefix(name, "a2amcp-tester") && strings.HasSuffix(name, ".zip") && strings.Contains(name, "darwin") && strings.Contains(name, "arm64") {
 				return a, true
 			}
 		}
@@ -321,6 +327,8 @@ func CheckUpdateDetailed() (UpdateInfo, error) {
 	info.HasUpdate = true
 	info.AssetURL = asset.URL
 	info.AssetName = asset.Name
+	info.AssetSize = asset.Size
+	info.AssetDigest = asset.Digest
 	return info, nil
 }
 
@@ -452,8 +460,18 @@ func validateBinaryFile(path, goos string) error {
 	return nil
 }
 
-// DownloadAndUpdate 下载并应用更新。仅 Windows 自替换、macOS 下载到「下载」目录供手动安装。
+// DownloadAndUpdate 下载并应用更新（兼容旧调用：不校验摘要/大小）。
+// 仅 Windows 自替换、macOS 下载到「下载」目录供手动安装。
 func DownloadAndUpdate(assetURL string) string {
+	return downloadAndUpdate(assetURL, "", 0)
+}
+
+// DownloadAndUpdateVerified 使用 Release API 提供的 size 与 sha256 digest 校验下载内容后再应用。
+func DownloadAndUpdateVerified(assetURL, digest string, size int64) string {
+	return downloadAndUpdate(assetURL, digest, size)
+}
+
+func downloadAndUpdate(assetURL, digest string, size int64) string {
 	if err := validateAssetURL(assetURL); err != nil {
 		return "更新失败: " + err.Error()
 	}
@@ -462,18 +480,53 @@ func DownloadAndUpdate(assetURL string) string {
 		if err := updatePlatformSupported(runtime.GOOS, runtime.GOARCH); err != nil {
 			return "更新失败: " + err.Error()
 		}
-		return downloadForManualInstall(assetURL)
+		return downloadForManualInstall(assetURL, digest, size)
 	case "windows":
 		if err := updatePlatformSupported(runtime.GOOS, runtime.GOARCH); err != nil {
 			return "更新失败: " + err.Error()
 		}
-		return downloadAndReplace(assetURL)
+		return downloadAndReplace(assetURL, digest, size)
 	default:
 		return "当前平台不支持自动更新，请前往 GitHub Releases 手动下载"
 	}
 }
 
-func downloadForManualInstall(assetURL string) string {
+// verifyDownloadedFile 校验下载文件大小与 GitHub 提供的 sha256 digest；空值表示旧 API 未提供，跳过对应校验。
+func verifyDownloadedFile(path, digest string, size int64) error {
+	if size > 0 {
+		st, err := os.Stat(path)
+		if err != nil {
+			return fmt.Errorf("读取下载文件信息失败: %v", err)
+		}
+		if st.Size() != size {
+			return fmt.Errorf("下载文件大小不匹配: 期望 %d 字节，实际 %d 字节", size, st.Size())
+		}
+	}
+	digest = strings.ToLower(strings.TrimSpace(digest))
+	if digest == "" {
+		return nil
+	}
+	parts := strings.SplitN(digest, ":", 2)
+	if len(parts) != 2 || parts[0] != "sha256" || len(parts[1]) != 64 {
+		return fmt.Errorf("不支持的更新摘要格式: %q", digest)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("打开下载文件失败: %v", err)
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return fmt.Errorf("计算下载文件摘要失败: %v", err)
+	}
+	got := hex.EncodeToString(h.Sum(nil))
+	if got != parts[1] {
+		return fmt.Errorf("下载文件 SHA256 校验失败: 期望 %s，实际 %s", parts[1], got)
+	}
+	return nil
+}
+
+func downloadForManualInstall(assetURL, digest string, size int64) string {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
 		home = ""
@@ -505,13 +558,16 @@ func downloadForManualInstall(assetURL string) string {
 	if err := validateBinaryFile(tmpPath, "darwin"); err != nil {
 		return "下载失败: " + err.Error()
 	}
+	if err := verifyDownloadedFile(tmpPath, digest, size); err != nil {
+		return "下载失败: " + err.Error()
+	}
 	if err := os.Rename(tmpPath, dst); err != nil {
 		return fmt.Sprintf("写入失败: %v", err)
 	}
 	return fmt.Sprintf("已下载到 %s\n请解压后将 a2amcp-tester.app 拖入「应用程序」覆盖旧版本", dst)
 }
 
-func downloadAndReplace(assetURL string) string {
+func downloadAndReplace(assetURL, digest string, size int64) string {
 	exePath, err := os.Executable()
 	if err != nil {
 		return fmt.Sprintf("获取自身路径失败: %v", err)
@@ -537,6 +593,9 @@ func downloadAndReplace(assetURL string) string {
 	}
 	defer os.Remove(tmpPath) // 成功 rename 后此路径已不存在；失败时清理
 	if err := validateBinaryFile(tmpPath, "windows"); err != nil {
+		return "下载失败: " + err.Error()
+	}
+	if err := verifyDownloadedFile(tmpPath, digest, size); err != nil {
 		return "下载失败: " + err.Error()
 	}
 

@@ -1164,7 +1164,7 @@ func (a *App) DownloadUpdate() string {
 	if !info.HasUpdate {
 		return "已是最新版本"
 	}
-	msg := DownloadAndUpdate(info.AssetURL)
+	msg := DownloadAndUpdateVerified(info.AssetURL, info.AssetDigest, info.AssetSize)
 	if strings.HasPrefix(msg, "更新完成") {
 		a.mu.Lock()
 		ctx := a.ctx
