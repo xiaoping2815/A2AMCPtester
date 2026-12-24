@@ -287,6 +287,7 @@ export default function App() {
     <ConfigProvider locale={zhCN} theme={{ token: { colorPrimary: '#3b82f6', borderRadius: 8 } }}>
       <Layout style={{ height: '100vh' }}>
         <Header style={{ display: 'flex', alignItems: 'center', background: '#fff', borderBottom: '1px solid #e2e6ed', padding: '0 16px', height: 56, lineHeight: '56px', gap: 12 }}>
+          <img src="/icon.png" alt="A2AMCP" style={{ width: 34, height: 34, borderRadius: 8, flexShrink: 0, boxShadow: '0 1px 3px rgba(29,78,216,.25)' }} />
           <Title level={4} style={{ margin: 0, whiteSpace: 'nowrap', flexShrink: 0 }} title={configPath}>A2A / MCP 协议测试工具</Title>
           <Tag color="success" style={{ flexShrink: 0, margin: 0 }}>{config.profile || 'stable'}</Tag>
         </Header>

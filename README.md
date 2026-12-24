@@ -178,7 +178,7 @@ GUI 顶部「检查更新」会查 GitHub 最新 Release：
 {
   "schema_version": 2,
   "profile": "stable",
-  "tool_version": "0.17.0",
+  "tool_version": "0.18.0",
   "protocol_versions": ["2026-07-28", "2025-11-25"],
   "mcp_servers": [
     {
@@ -310,6 +310,7 @@ MCP 与 A2A 的首次探测结果仍要求连通；配置了期望且失败时�
 | `report.go` | HTML 报告渲染 / history |
 | `report_export.go` | **CSV / JUnit XML / JSON 报告导出与 `--cli report --format` 参数处理** |
 | `expectation.go` | **期望配置、四态判定引擎、MCP/A2A 断言执行与断言报告** |
+| `build/make_icon.py` | **应用图标生成脚本（Pillow）：输出 appicon.png、Windows icon.ico、macOS iconfile.icns 与前端 favicon** |
 | `cli.go` | CLI 模式 |
 | `cli_extra.go` | **CLI 扩展：mcp/a2a 可选 Token、tool、task/tasks、history、openai --stream** |
 | `zz_regression_test.go` / `oauth_test.go` / `connector_test.go` / `connector_ta_test.go` / `*_fix_test.go` / `openai_test.go` | 回归测试（配置、服务、OAuth 全链路、两套 Connector 规范、MCP/A2A 协议、安全与更新、OpenAI→A2A 对话） |
