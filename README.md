@@ -163,6 +163,7 @@ GUI 顶部「检查更新」会查 GitHub 最新 Release：
 
 - **Windows**：自动下载、备份旧 exe、替换并重启
 - **macOS**：下载 zip 到「下载」文件夹，提示手动解压覆盖（程序在 `.app` 包内，无法自替换）
+- 下载后按 GitHub Release API 提供的 `size` 与 `sha256` digest 校验文件完整性；校验失败不会替换旧版本
 
 ## 配置
 
@@ -178,7 +179,7 @@ GUI 顶部「检查更新」会查 GitHub 最新 Release：
 {
   "schema_version": 2,
   "profile": "stable",
-  "tool_version": "0.18.1",
+  "tool_version": "0.18.2",
   "protocol_versions": ["2026-07-28", "2025-11-25"],
   "mcp_servers": [
     {

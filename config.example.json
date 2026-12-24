@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "profile": "stable",
-  "tool_version": "0.18.1",
+  "tool_version": "0.18.2",
   "protocol_versions": ["2026-07-28", "2025-11-25"],
   "mcp_servers": [
     {

@@ -74,9 +74,9 @@ jobs:
           if-no-files-found: error
 
   release-macos:
-    name: macos-latest
+    name: macos-26
     needs: release-windows
-    runs-on: macos-latest
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
 
